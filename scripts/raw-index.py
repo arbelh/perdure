@@ -58,7 +58,6 @@ import importlib.util
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -213,15 +212,6 @@ def stores_for(root: Path) -> list[tuple[Path, bool]]:
             if any(name.startswith(sl + "-") for sl in slugs):
                 prefixed.append(d)
     return [(d, True) for d in exact] + [(d, False) for d in prefixed]
-
-
-def git(args: list[str], cwd: Path) -> str:
-    try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
-                           text=True, timeout=20)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
 
 
 def scan_transcript(path: Path) -> dict:
@@ -582,7 +572,7 @@ def main() -> int:
               f"(looked for slug {project_slug(root.resolve())!r})", file=sys.stderr)
         return 2
 
-    head = git(["rev-parse", "--short", "HEAD"], root)
+    head = _pa.git_out(root, ["rev-parse", "--short", "HEAD"])
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
 
     seen: dict[str, dict] = {}

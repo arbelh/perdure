@@ -6,8 +6,20 @@ Reads the raw transcript Claude Code stores at
 file preserving the dialogue, with tool calls summarized and operational noise
 stripped.
 
+Cursor's chats (the editor's and its CLI's, in Cursor and in Grok Build) are
+read too: --session-id takes a Cursor conversation id, looked up in
+~/.cursor/projects/*/agent-transcripts/<id>/<id>.jsonl after Claude Code's
+store, and --transcript takes a file. The format is told per file: Cursor's
+lines are {"role": "user"|"assistant", "message": {"content": [...]}} and
+{"type": "turn_ended", ...}, Claude Code's carry "type" user or assistant.
+Cursor's transcript holds the dialogue and the tool calls, not the tools'
+results; the archive's header says so. Its dates come from the lines'
+timestamps when they carry any, else from the file's times. --sweep reads
+Claude Code's store only.
+
 Modes:
     Single session:  --session-id <uuid> [--output <path>]
+                     [--transcript <file>] (the session id defaults to its name)
     Sweep project:   --sweep [--project-dir <path>] [--force]
 
 Formats:
@@ -28,10 +40,11 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
 import re
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -47,6 +60,7 @@ _pa_spec.loader.exec_module(_pa)
 # ---------------------------------------------------------------------------
 
 PROJECTS_ROOT = Path.home() / ".claude" / "projects"
+CURSOR_PROJECTS = Path.home() / ".cursor" / "projects"
 TOOL_OUTPUT_MAX_LINES = 3
 TOOL_OUTPUT_MAX_CHARS = 240
 COMMAND_MAX_CHARS = 120
@@ -72,15 +86,29 @@ def projects_dir_for(cwd: str | Path) -> Path:
     return PROJECTS_ROOT / project_slug(cwd)
 
 
+def safe_slug(slug) -> str:
+    """The slug as a file name part: [A-Za-z0-9._-] kept, anything else "-";
+    "unknown" for an empty result, "." or "..". A transcript's `slug` is its
+    own text: "../../x" put the archive outside perdure/archives/ (2026-12-23)."""
+    s = re.sub(r"[^A-Za-z0-9._-]", "-", str(slug))
+    return s if s not in ("", ".", "..") else "unknown"
+
+
 def archive_filename(session_id: str, slug: str, first_date: str, n: int = 1) -> str:
     """The archive's file name; n > 1 numbers a name another session's archive
     already holds (the short id stays last, where existing_archives reads it)."""
     short = session_id[:8]
     count = f"{n}-" if n > 1 else ""
-    return f"session-{first_date}-{slug}-{count}{short}.md"
+    return f"session-{first_date}-{safe_slug(slug)}-{count}{short}.md"
 
 
 _HEADER_ID = re.compile(r"^\*\*Session ID:\*\* `([^`\n]+)`", re.M)
+# the characters a transcript's session id may bring into an archive's name and
+# header: a UUID's, and those of Cursor's names (_paths.cursor_chat_name:
+# encodeURIComponent's unreserved set, "%" written "_"). A lone surrogate or a
+# NUL crashed the export; a newline or a backtick broke the header's read-back,
+# so each export made a numbered twin (review, 2026-12-23).
+ID_OK = re.compile(r"[A-Za-z0-9._~!*'()-]+")
 
 
 def archive_session_id(path: Path) -> str | None:
@@ -100,14 +128,15 @@ def archive_session_id(path: Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 def iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as f:
+    # errors="replace": a byte that is not UTF-8 costs its character, not the export
+    with path.open("r", encoding="utf-8", errors="replace") as f:
         for line_no, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 yield json.loads(line)
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, RecursionError) as e:
                 print(f"warning: JSONL parse error at line {line_no}: {e}",
                       file=sys.stderr)
 
@@ -125,7 +154,8 @@ def extract_text(content: Any) -> str:
         parts = []
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
+                t = block.get("text", "")
+                parts.append(t if isinstance(t, str) else "")
             elif isinstance(block, str):
                 parts.append(block)
         return "\n".join(parts)
@@ -217,6 +247,20 @@ def summarize_tool_use(tu: dict[str, Any], fmt: str) -> str:
     return f"*Tool:* `{name}`"
 
 
+def summarize_cursor_tool_use(tu: dict[str, Any], fmt: str) -> str:
+    """summarize_tool_use for a Cursor tool call: Shell is its Bash, a file
+    may be named by `path`, and a value of an unexpected type never breaks
+    the line."""
+    name = tu.get("name") if isinstance(tu.get("name"), str) else "?"
+    inp = tu.get("input") if isinstance(tu.get("input"), dict) else {}
+    if "file_path" not in inp and isinstance(inp.get("path"), str):
+        inp = dict(inp, file_path=inp["path"])
+    try:
+        return summarize_tool_use({"name": "Bash" if name == "Shell" else name, "input": inp}, fmt)
+    except Exception:
+        return f"*Tool:* `{name}`"
+
+
 def summarize_tool_result(content: Any, fmt: str) -> str | None:
     """Short markdown of a tool result, if worth showing (verbose mode only)."""
     if fmt != "verbose":
@@ -299,6 +343,128 @@ def collect_metadata(messages: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def is_cursor_transcript(messages: list[Any]) -> bool:
+    """True for Cursor's transcript format: lines {"role", "message":
+    {"content": [...]}} without a "type", and {"type": "turn_ended"}. A line
+    with Claude Code's "type" user or assistant makes it Claude Code's."""
+    cursor = False
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        t = m.get("type")
+        if t in ("user", "assistant"):
+            return False
+        if t == "turn_ended" or (t is None and m.get("role") in ("user", "assistant")
+                                 and isinstance(m.get("message"), dict)):
+            cursor = True
+    return cursor
+
+
+def cursor_lines(messages: list[Any]) -> Iterator[dict[str, Any]]:
+    """Cursor's dialogue lines: a role of user or assistant and a message object."""
+    for m in messages:
+        if isinstance(m, dict) and m.get("type") is None and m.get("role") in ("user", "assistant") \
+                and isinstance(m.get("message"), dict):
+            yield m
+
+
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+                                       "nov", "dec"), 1)}
+# Cursor opens a user message with <timestamp>Monday, Dec 21, 2026, 10:06 PM (UTC-8)</timestamp>
+_CURSOR_TS = re.compile(
+    r"<timestamp>\s*(?:[A-Za-z]+,\s*)?([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4}),?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?"
+    r"\s*([AaPp])\.?[Mm]\.?\s*\(\s*(?:UTC|GMT)\s*(?:([+-])(\d{1,2})(?::?(\d{2}))?)?\s*\)\s*</timestamp>")
+_CURSOR_WRAP = re.compile(r"<(timestamp|message_address)>.*?</\1>", re.S)
+_CURSOR_QUERY = re.compile(r"</?user_query>")
+
+
+def cursor_timestamp(text: Any) -> datetime | None:
+    """The first <timestamp> of a Cursor user message, as a datetime in its own
+    offset; None when there is none or it does not parse."""
+    m = _CURSOR_TS.search(text) if isinstance(text, str) else None
+    mon = _MONTHS.get(m.group(1)[:3].lower()) if m else None
+    if mon is None or not 1 <= int(m.group(4)) <= 12:
+        return None
+    try:
+        hour = int(m.group(4)) % 12 + (12 if m.group(7).lower() == "p" else 0)
+        off = timedelta(hours=int(m.group(9) or 0), minutes=int(m.group(10) or 0))
+        return datetime(int(m.group(3)), mon, int(m.group(2)), hour, int(m.group(5)), int(m.group(6) or 0),
+                        tzinfo=timezone(-off if m.group(8) == "-" else off))
+    except (ValueError, OverflowError):
+        return None
+
+
+def cursor_user_text(content: Any) -> str:
+    """A Cursor user message's text without the wrappers Cursor adds: its
+    <timestamp> and <message_address> elements go, and <user_query>'s tags."""
+    return _CURSOR_QUERY.sub("", _CURSOR_WRAP.sub("", extract_text(content))).strip()
+
+
+def cursor_chat_folder(jsonl_path: Path) -> str | None:
+    """Cursor's folder for the chat's workspace, from the transcript's place
+    (~/.cursor/projects/<folder>/agent-transcripts/<name>/<name>.jsonl), or
+    None for a file elsewhere."""
+    parts = Path(jsonl_path).parts
+    if len(parts) >= 5 and parts[-3] == "agent-transcripts" and parts[-1] == parts[-2] + ".jsonl":
+        return parts[-4]
+    return None
+
+
+def collect_cursor_metadata(messages: list[Any], jsonl_path: Path, project_dir: Path,
+                            session_id: str | None, aliases=()) -> dict[str, Any]:
+    """collect_metadata for a Cursor transcript. The id is the one asked for,
+    as Cursor writes it in its file names, else the file's name; the name the
+    project folder's, as for a Claude Code transcript without a slug. Dates
+    come from the user messages' <timestamp>s, each in its own offset, else
+    from the file's times. `elsewhere` when the chat's Cursor folder is not
+    exactly project_dir's (project_dir and its aliases, the paths it was given
+    as, compared by Cursor's slug). Exact only: Cursor's slug maps "/" and "-"
+    alike, so a subfolder and a sibling such as foo/bar and foo-bar share a
+    prefix; a chat from a subfolder is reported as elsewhere, never a sibling's
+    as this project's."""
+    stamps = [t for t in (cursor_timestamp(extract_text(m["message"].get("content")))
+                          for m in cursor_lines(messages) if m["role"] == "user") if t is not None]
+    file_times = not stamps
+    if file_times:
+        st = jsonl_path.stat()
+        first_ts = datetime.fromtimestamp(getattr(st, "st_birthtime", st.st_mtime), timezone.utc).isoformat()
+        last_ts = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat()
+    else:
+        first_ts, last_ts = min(stamps).isoformat(), max(stamps).isoformat()
+    folder = cursor_chat_folder(jsonl_path)
+    own = set()
+    for d in (project_dir, *aliases):
+        o = _pa.cursor_slug(d)
+        own.update((o, o[len("private-"):] if o.startswith("private-") else o))   # macOS /tmp, /var
+    elsewhere = folder is not None and not any(folder == o for o in own if o)
+    user_count = assistant_count = 0
+    tool_counter: Counter[str] = Counter()
+    for m in cursor_lines(messages):
+        content = m["message"].get("content")
+        if m["role"] == "user":
+            if strip_system_reminders(cursor_user_text(content)).strip():
+                user_count += 1
+        else:
+            assistant_count += 1
+            for tu in extract_tool_uses(content):
+                name = tu.get("name")
+                tool_counter[name if isinstance(name, str) else "?"] += 1
+    name = project_slug(project_dir.name) if project_dir.name else "unknown"
+    return {
+        "session_id": (_pa.cursor_chat_name(session_id) if session_id else None) or jsonl_path.stem,
+        "cwd": str(project_dir),
+        "slug": name,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+        "file_times": file_times,
+        "chat_folder": folder,
+        "elsewhere": elsewhere,
+        "user_count": user_count,
+        "assistant_count": assistant_count,
+        "tool_counter": tool_counter,
+    }
+
+
 def format_ts(ts: str) -> str:
     """Format ISO timestamp for display. Returns '' if unparseable."""
     if not ts:
@@ -324,6 +490,14 @@ def date_only(ts: str) -> str:
 # Markdown rendering
 # ---------------------------------------------------------------------------
 
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
 def render_header(meta: dict[str, Any], jsonl_path: Path, fmt: str) -> str:
     tool_total = sum(meta["tool_counter"].values())
     tool_breakdown = ", ".join(
@@ -331,13 +505,6 @@ def render_header(meta: dict[str, Any], jsonl_path: Path, fmt: str) -> str:
         for name, n in meta["tool_counter"].most_common()
     ) or "none"
     jsonl_size = jsonl_path.stat().st_size if jsonl_path.exists() else 0
-
-    def human_size(n: int) -> str:
-        for unit in ("B", "KB", "MB", "GB"):
-            if n < 1024:
-                return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
-            n /= 1024
-        return f"{n:.1f} TB"
 
     return (
         f"# Session Archive: {meta['slug']}\n"
@@ -349,6 +516,37 @@ def render_header(meta: dict[str, Any], jsonl_path: Path, fmt: str) -> str:
         f"**Messages:** {meta['user_count']} user / {meta['assistant_count']} assistant  \n"
         f"**Tool calls:** {tool_total} ({tool_breakdown})  \n"
         f"**Compactions:** {meta['compactions']}  \n"
+        f"**Format:** {fmt}  \n"
+        f"**Source:** `{jsonl_path}` ({human_size(jsonl_size)})  \n"
+        f"**Exported:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n"
+        f"\n"
+        f"---\n"
+    )
+
+
+def render_cursor_header(meta: dict[str, Any], jsonl_path: Path, fmt: str) -> str:
+    """render_header for a Cursor transcript: the same lines where Cursor's
+    transcript has the facts, and a line saying what it does not keep."""
+    tool_total = sum(meta["tool_counter"].values())
+    tool_breakdown = ", ".join(f"{name}: {n}" for name, n in meta["tool_counter"].most_common()) or "none"
+    jsonl_size = jsonl_path.stat().st_size if jsonl_path.exists() else 0
+    when = " (the transcript file's times: no message carries one)" if meta["file_times"] else ""
+    project = f"**Project:** `{meta['cwd']}`  \n"
+    if meta["chat_folder"] and meta["elsewhere"]:      # exported by hand into another project
+        project = (f"**Project:** `{meta['chat_folder']}` (Cursor's folder name for the chat's workspace)  \n"
+                   f"**Exported into:** `{meta['cwd']}`  \n")
+    elif meta["chat_folder"]:
+        project += f"**Chat's workspace:** `{meta['chat_folder']}` (Cursor's folder name)  \n"
+    return (
+        f"# Session Archive: {meta['slug']}\n"
+        f"\n"
+        f"**Session ID:** `{meta['session_id']}`  \n"
+        f"**Host:** Cursor (or Grok Build). Its transcript keeps the dialogue and the tool calls, "
+        f"not the tools' results, so this archive has none  \n"
+        f"**Date range:** {format_ts(meta['first_ts'])} → {format_ts(meta['last_ts'])}{when}  \n"
+        f"{project}"
+        f"**Messages:** {meta['user_count']} user / {meta['assistant_count']} assistant  \n"
+        f"**Tool calls:** {tool_total} ({tool_breakdown})  \n"
         f"**Format:** {fmt}  \n"
         f"**Source:** `{jsonl_path}` ({human_size(jsonl_size)})  \n"
         f"**Exported:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}\n"
@@ -397,7 +595,7 @@ def render_user_message(msg: dict[str, Any]) -> str | None:
     return f"\n**User{ts_suffix}:**\n\n{quoted}\n"
 
 
-def render_assistant_message(msg: dict[str, Any], fmt: str) -> str | None:
+def render_assistant_message(msg: dict[str, Any], fmt: str, summarize=summarize_tool_use) -> str | None:
     inner = msg.get("message", {}) or {}
     content = inner.get("content", [])
     text = extract_text(content).strip()
@@ -411,7 +609,7 @@ def render_assistant_message(msg: dict[str, Any], fmt: str) -> str | None:
         parts.append(f"\n{text}\n")
 
     if tool_uses and fmt != "brief":
-        tool_lines = [summarize_tool_use(tu, fmt) for tu in tool_uses]
+        tool_lines = [summarize(tu, fmt) for tu in tool_uses]
         parts.append("\n" + "\n".join(tool_lines) + "\n")
 
     return "".join(parts)
@@ -442,43 +640,113 @@ def render_footer(meta: dict[str, Any]) -> str:
     )
 
 
+def render_cursor_messages(messages: list[Any], fmt: str) -> str:
+    """The dialogue of a Cursor transcript; turn_ended and other typed lines
+    are skipped. A user line reads as Claude Code's does, without Cursor's
+    wrappers, stamped with its own <timestamp>."""
+    out: list[str] = []
+    for msg in cursor_lines(messages):
+        if msg["role"] == "user":
+            content = msg["message"].get("content")
+            ts = cursor_timestamp(extract_text(content))
+            line = {"message": {"content": cursor_user_text(content)}}
+            if ts is not None:
+                line["timestamp"] = ts.isoformat()
+            rendered = render_user_message(line)
+        else:
+            rendered = render_assistant_message(msg, fmt, summarize=summarize_cursor_tool_use)
+        if rendered:
+            out.append(rendered)
+    return "".join(out)
+
+
+def render_cursor_footer(jsonl_path: Path) -> str:
+    return (
+        "\n---\n"
+        "\n*Archive generated by `perdure` "
+        f"v1.5 (export-session.py).*  \n"
+        f"*Source of truth: the Cursor transcript `{jsonl_path}`.*\n"
+    )
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """text to path through a temporary file beside it and a rename, so a run
+    stopped mid-write (a Cursor hook past its timeout) leaves the old archive
+    or the new one, never half of one. A new file gets the mode write_text
+    would give it; an existing one keeps its own."""
+    try:
+        mode = path.stat().st_mode & 0o7777 if not path.is_symlink() else None
+    except OSError:
+        mode = None
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8", errors="replace"))     # a lone surrogate becomes "?"
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 # ---------------------------------------------------------------------------
 # Main operations
 # ---------------------------------------------------------------------------
+
+class Refused(RuntimeError):
+    """A refusal: main() prints it as one line and exits 1."""
+
+
+def check_archive_dir(project_dir: Path) -> None:
+    """Refuse an archive folder a link would move: perdure/, perdure/archives/
+    or perdure/.gitignore a link, or the archive folder resolving anywhere but
+    <project, resolved>/perdure/archives (as the close gate checks the HANDOFF
+    page). Run before anything is created there, and again after."""
+    pd = project_dir / "perdure"
+    for p in (pd, pd / "archives", pd / ".gitignore"):
+        if p.is_symlink():
+            raise Refused(f"{p} is a link; not writing archives through it")
+    want = os.path.join(os.path.realpath(project_dir), "perdure", "archives")
+    if os.path.realpath(pd / "archives") != want:
+        raise Refused(f"{pd / 'archives'} does not resolve to {want}; not writing archives there")
+
 
 def export_session(
     jsonl_path: Path,
     output_path: Path | None,
     fmt: str,
     project_dir: Path,
+    session_id: str | None = None,
+    aliases=(),
 ) -> Path:
-    """Export a single JSONL to markdown. Returns the output path."""
+    """Export a single JSONL to markdown. Returns the output path. session_id
+    names a Cursor transcript's session (its lines carry none); Claude Code's
+    transcript names its own. aliases: other spellings of project_dir (as
+    given, unresolved), to tell whether a Cursor chat belongs to it."""
     messages = list(iter_jsonl(jsonl_path))
     if not messages:
         raise RuntimeError(f"No messages in {jsonl_path}")
 
-    meta = collect_metadata(messages)
+    cursor = is_cursor_transcript(messages)
+    meta = collect_cursor_metadata(messages, jsonl_path, project_dir, session_id, aliases) if cursor \
+        else collect_metadata(messages)
+    if cursor and meta["elsewhere"]:
+        print(f"warning: this chat is from Cursor's workspace folder {meta['chat_folder']}, not "
+              f"{project_dir}; archiving it there anyway (--project-dir names another project)",
+              file=sys.stderr)
     if not output_path:
         archive_dir = project_dir / "perdure" / "archives"
-        _gi = archive_dir.parent / ".gitignore"
-        if not _gi.exists():
-            archive_dir.parent.mkdir(parents=True, exist_ok=True)
-            _body = ("# perdure records root (ADR-010). Committed: workflows/, decisions/.\n"
-                     "# Local by default (opt in explicitly before committing):\narchives/\nruns/\n")
-            try:
-                import json as _json
-                _pp = Path.home() / ".claude" / "perdure-preferences.json"
-                if _pp.exists():
-                    if _json.loads(_pp.read_text(encoding="utf-8")).get("preferences", {}).get("commit-archives") is True:
-                        _body = ("# perdure records root (ADR-010). All records committed (commit-archives: true).\n"
-                                 "# Scratch only:\nruns/.last-spawn.json\n")
-            except Exception:
-                pass
-            try:
-                _gi.write_text(_body, encoding="utf-8")
-            except OSError:
-                pass
-        archive_dir.mkdir(parents=True, exist_ok=True)
+        check_archive_dir(project_dir)
+        # the name and the header carry the transcript's session id: refused before anything is created
+        # unless it holds only a UUID's characters and those of Cursor's names (ID_OK)
+        if meta["session_id"] and not (isinstance(meta["session_id"], str) and ID_OK.fullmatch(meta["session_id"])):
+            raise Refused(f"the transcript's session id {str(meta['session_id'])[:40]!r} has characters an archive's "
+                          "name cannot carry; not archiving it")
         fname = archive_filename(
             meta["session_id"],
             meta["slug"],
@@ -498,20 +766,62 @@ def export_session(
             # the name is taken (another session sharing the short id, the
             # same day and slug): number it rather than overwrite that archive
             while output_path.exists() or output_path.is_symlink():
+                if cursor and output_path.is_file() and not output_path.is_symlink() \
+                        and archive_session_id(output_path) == sid:
+                    break         # another run for this chat wrote it just now: the same archive
                 n += 1
                 output_path = archive_dir / archive_filename(
                     meta["session_id"], meta["slug"], date_only(meta["first_ts"]), n)
+        # the final name must name a file in archive_dir itself, checked before anything is created
+        if os.path.dirname(os.path.abspath(output_path)) != os.path.abspath(archive_dir):
+            raise Refused(f"the archive's name would put it outside {archive_dir}; not writing it")
+        _gi = archive_dir.parent / ".gitignore"
+        if not _gi.exists():
+            archive_dir.parent.mkdir(parents=True, exist_ok=True)
+            _body = ("# perdure records root (ADR-010). Committed: workflows/, decisions/.\n"
+                     "# Local by default (opt in explicitly before committing):\narchives/\nruns/\n")
+            try:
+                import json as _json
+                _pp = Path.home() / ".claude" / "perdure-preferences.json"
+                if _pp.exists():
+                    if _json.loads(_pp.read_text(encoding="utf-8")).get("preferences", {}).get("commit-archives") is True:
+                        _body = ("# perdure records root (ADR-010). All records committed (commit-archives: true).\n"
+                                 "# Scratch only:\nruns/.last-spawn.json\n")
+            except Exception:
+                pass
+            try:
+                _gi.write_text(_body, encoding="utf-8")
+            except OSError:
+                pass
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        check_archive_dir(project_dir)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if cursor:
+        write_atomic(output_path, render_cursor_header(meta, jsonl_path, fmt)
+                     + render_cursor_messages(messages, fmt) + render_cursor_footer(jsonl_path))
+        return output_path
     header = render_header(meta, jsonl_path, fmt)
     body = render_messages(messages, fmt)
     footer = render_footer(meta)
-    output_path.write_text(header + body + footer, encoding="utf-8")
+    output_path.write_text(header + body + footer, encoding="utf-8", errors="replace")
     return output_path
+
+
+def check_session_id(session_id: str) -> None:
+    """Refuse an id that is not a plain name before it goes into a path and a
+    glob: a "/" or "\\", "..", a glob character, a NUL or a leading "-". "*"
+    exported any session, an absolute path read a file outside the stores
+    (2026-12-23). Claude Code's ids are UUIDs, Cursor's UUID-like."""
+    if not session_id or session_id.startswith("-") or ".." in session_id \
+            or any(c in session_id for c in "/\\*?[]\0"):
+        raise Refused(f"--session-id {session_id[:80]!r} is not a session id (a path, a wildcard, "
+                      "'..' or a leading '-'); give the id itself, or the file with --transcript")
 
 
 def find_jsonl_for_session(session_id: str, project_dir: Path) -> Path:
     """Locate the JSONL file for a given session ID, searching project dir first."""
+    check_session_id(session_id)
     slug = project_slug(project_dir)
     candidate = PROJECTS_ROOT / slug / f"{session_id}.jsonl"
     if candidate.exists():
@@ -519,8 +829,17 @@ def find_jsonl_for_session(session_id: str, project_dir: Path) -> Path:
     # Fall back: scan all project dirs
     for p in PROJECTS_ROOT.glob(f"*/{session_id}.jsonl"):
         return p
+    # Then Cursor's chats (the editor's and its CLI's), by conversation id, named
+    # as Cursor names them; a link out of ~/.cursor/projects is not followed
+    name = _pa.cursor_chat_name(session_id)
+    if name is not None and CURSOR_PROJECTS.is_dir():
+        store = os.path.realpath(CURSOR_PROJECTS)
+        for d in sorted(CURSOR_PROJECTS.iterdir()):
+            real = os.path.realpath(d / "agent-transcripts" / name / f"{name}.jsonl")
+            if real.startswith(store + os.sep) and os.path.isfile(real):
+                return Path(real)
     raise FileNotFoundError(
-        f"No JSONL found for session {session_id} under {PROJECTS_ROOT}"
+        f"No JSONL found for session {session_id} under {PROJECTS_ROOT} or {CURSOR_PROJECTS}"
     )
 
 
@@ -574,6 +893,7 @@ def existing_archives(project_dir: Path) -> set[str]:
 
 def sweep_project(project_dir: Path, fmt: str, force: bool) -> list[Path]:
     """Archive every JSONL for this project that isn't already archived."""
+    check_archive_dir(project_dir)
     jsonl_dir = projects_dir_for(project_dir)
     if not jsonl_dir.exists():
         raise FileNotFoundError(f"No project dir found: {jsonl_dir}")
@@ -607,7 +927,11 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    parser.add_argument("--session-id", help="UUID of session to archive")
+    parser.add_argument("--session-id", help="UUID of session to archive (a Claude Code session, "
+                                             "or a Cursor conversation)")
+    parser.add_argument("--transcript", type=Path,
+                        help="Archive this transcript file (Claude Code's or Cursor's) instead of "
+                             "looking it up by --session-id")
     parser.add_argument("--output", type=Path,
                         help="Output file path (default: archives/<auto>.md)")
     parser.add_argument("--format", choices=("brief", "medium", "verbose"),
@@ -622,17 +946,24 @@ def main() -> int:
 
     project_dir = args.project_dir.resolve()
 
-    if args.sweep:
-        written = sweep_project(project_dir, args.format, args.force)
-        print(f"\nSweep complete: {len(written)} archive(s) written to "
-              f"{project_dir / 'perdure' / 'archives'}")
-        return 0
+    try:
+        if args.sweep:
+            written = sweep_project(project_dir, args.format, args.force)
+            print(f"\nSweep complete: {len(written)} archive(s) written to "
+                  f"{project_dir / 'perdure' / 'archives'}")
+            return 0
 
-    if not args.session_id:
-        parser.error("--session-id required (or use --sweep)")
-
-    jsonl = find_jsonl_for_session(args.session_id, project_dir)
-    out = export_session(jsonl, args.output, args.format, project_dir)
+        if args.transcript:
+            jsonl = args.transcript
+        elif not args.session_id:
+            parser.error("--session-id required (or use --sweep)")
+        else:
+            jsonl = find_jsonl_for_session(args.session_id, project_dir)
+        out = export_session(jsonl, args.output, args.format, project_dir, session_id=args.session_id,
+                             aliases=(Path(os.path.abspath(args.project_dir)),))
+    except Refused as e:
+        print(f"export-session.py: refused: {e}", file=sys.stderr)
+        return 1
     print(f"Archive written: {out}")
     return 0
 

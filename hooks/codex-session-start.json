@@ -1,5 +1,5 @@
 {
-  "description": "perdure hooks for Codex only, listed in .codex-plugin/plugin.json beside hooks/hooks.json; Claude Code does not read this file. SessionStart gives a session that starts, clears or compacts perdure's records rule from templates/AGENTS.user.md, unless an instructions file Codex reads already carries it; a resumed or forked session already has it. Silent otherwise, fail-open.",
+  "description": "perdure hooks for Codex only, listed in .codex-plugin/plugin.json beside hooks/hooks.json; Claude Code does not read this file. SessionStart gives a session that starts, clears or compacts perdure's records rule from templates/AGENTS.user.md, unless an instructions file Codex reads already carries it; a resumed or forked session already has it. It also prints the index of the project's perdure/lessons/ as unverified hints (4.5.0; off with lessons: false under preferences, or at the top level, in ~/.claude/perdure-preferences.json, or PERDURE_LESSONS=off; either leaves the rule); Codex gets no per-tool lesson delivery, and hooks.json's lessons hooks stay silent under Codex. Silent otherwise, fail-open.",
   "hooks": {
     "SessionStart": [
       {

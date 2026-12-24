@@ -4,13 +4,13 @@
     "name": "Arbel Hakopian"
   },
   "metadata": {
-    "description": "perdure \u2014 committed records your agents can trust."
+    "description": "Perdure \u2014 committed records, checked like code."
   },
   "plugins": [
     {
       "name": "perdure",
       "source": "./",
-      "description": "Checked memory skills for AI coding agents. Resume anywhere: any task, any session, any model, from a checkout. One markdown record per task, committed like code and checked like code, with a lint, a review gate, decision records, a generated HANDOFF page, and session archives.",
+      "description": "Checked memory skills for AI coding agents. Resume anywhere: any task, any session, any model, from a checkout. One markdown record per task, committed like code and checked like code, with a lint, a review gate, decision records, a generated HANDOFF page, session archives, and short lessons from past work delivered as unverified hints.",
       "license": "MIT",
       "keywords": [
         "records",
@@ -23,7 +23,7 @@
         "code-review",
         "long-running-work"
       ],
-      "version": "4.4.0"
+      "version": "4.5.0"
     }
   ]
 }

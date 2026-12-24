@@ -14,6 +14,8 @@ You are creating a new ADR — a structured, immutable record of a significant
 architectural or design decision. ADRs live in `perdure/decisions/` and survive
 workflows, sessions, and time.
 
+Outside Claude Code, `/perdure:<name>` means the `<name>` skill.
+
 ## When to use this skill
 
 Create an ADR when a task that never reads the originating record must still
@@ -29,8 +31,8 @@ choices do not. Typical shapes:
 **Don't create an ADR for** a choice only this task's files depend on, however
 large the change. When only the rule matters and not the why, propose a
 one-line addition to the project's instruction file (`CLAUDE.md` or
-`AGENTS.md`) instead, for the user to place — perdure never writes outside
-`perdure/`.
+`AGENTS.md`) instead, for the user to place: the records layer never writes
+outside `perdure/` on its own (the convention's write boundary).
 
 If unsure, ask the user: "Will another task have to obey this without reading the record?"
 
@@ -51,7 +53,8 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/next-adr-id.py" --root .
 ```
 It prints the id to use (`001` for the first decision): one more than the
 highest id in `perdure/decisions/` or on any local or remote-tracking branch,
-so two branches do not take the same number. (`${CLAUDE_PLUGIN_ROOT}` is the
+so ids visible on this machine are not reused; unfetched branches and
+concurrent work can still collide (step 5). (`${CLAUDE_PLUGIN_ROOT}` is the
 plugin directory, set by Claude Code. Without it, the same script sits in the
 plugin checkout's root `scripts/` directory, or in `scripts/` beside this
 SKILL.md in a skills-CLI install.)
@@ -143,7 +146,7 @@ If INDEX.md doesn't exist, create with this skeleton:
 
 ```markdown
 ---
-type: orchestrator-decisions-index
+type: perdure-decisions-index
 updated: <ISO-8601 timestamp>
 schema-version: 1
 ---
@@ -179,8 +182,9 @@ Add the new ADR to the **Active** section:
 Update the `updated:` frontmatter timestamp.
 
 **On a merge conflict in INDEX.md**, keep the rows from both sides, ordered by
-id. If both branches took the same id, rot-lint reports a `decision-id`
-finding. Fix it by renumbering the later decision to the id `next-adr-id.py`
+id, oldest first. If both branches took the same id, `rot-lint.py .` (run on
+the project root) reports a `decision-id` finding; a run on one record does
+not. Fix it by renumbering the later decision to the id `next-adr-id.py`
 prints, and every reference to it, in decisions and records, terminal ones
 included:
 
@@ -195,14 +199,21 @@ A mention of the shared number belongs to the branch that added it
 decision's branch's mentions; leave the rest unchanged, and change nothing
 else.
 
-### 6. Check .gitignore
+### 5b. Superseding an ADR
 
-Ask the user: "Commit `perdure/decisions/` to git?"
-- **Recommended: yes** (ADRs are team-facing, long-term team context)
-- If they say no, add `perdure/decisions/` to `.gitignore`
+To supersede ADR NNN: create the new ADR with `supersedes: [NNN]`; on NNN set
+`status: superseded` and `superseded-by: [MMM]` and change nothing else; move
+NNN's INDEX row to *Superseded*.
 
-Same default as workflow files — both are committed by default (docs/RECORDS-CONVENTION.md, also at
-references/RECORDS-CONVENTION.md beside this SKILL.md in a skills-CLI install); archives remain the gitignored privacy layer. Note: records carry no `authors` frontmatter by design — git already carries authorship once, and records document work, not workers.
+### 6. Commit policy
+
+Decisions are committed by default, like workflow records
+(docs/RECORDS-CONVENTION.md, *Commit policy*, also at
+references/RECORDS-CONVENTION.md beside this SKILL.md in a skills-CLI install).
+Do not ask. A user who wants them private adds `decisions/` to
+`perdure/.gitignore` themselves. Archives remain the gitignored privacy layer.
+Note: records carry no `author` frontmatter by design — git already carries
+authorship once, and records document work, not workers.
 
 ### 7. Report
 
@@ -214,18 +225,22 @@ Status: accepted
 Added to INDEX.md Active section
 
 Next steps:
-  - Review the ADR and edit any section that needs more detail
-  - Commit if your team shares ADRs
+  - Review the ADR now and fill any thin section before you commit it; once
+    committed it changes only as the safety rules allow
+  - Commit it with the work
   - View all: /perdure:decisions
 ```
 
 ## Safety rules
 
 - Never overwrite an existing ADR file
-- Always number with `next-adr-id.py` (it checks the files and every branch)
+- Number with `next-adr-id.py` (it checks the files and every local and
+  remote-tracking branch); the `ls` fallback is for when no script can be
+  reached, and sees the checked-out branch only
 - Never set `status: superseded` on creation (that's only set later)
 - Keep ADR files immutable after `status: accepted` except:
-  - Adding `superseded-by` when a new ADR supersedes this
+  - Setting `status: superseded` and `superseded-by` when a new ADR supersedes
+    this (step 5b)
   - Updating status to `deprecated` with reason
   - Backfilling `implementing-commits` after code ships
   - Renumbering a decision whose number another branch also took (step 5)

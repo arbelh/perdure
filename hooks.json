@@ -1,0 +1,40 @@
+{
+  "perdure": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 \"./hooks/lessons-delivery.py\" session-start --antigravity",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "replace_file_content|multi_replace_file_content|edit_file|write_to_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"./hooks/rot-lint-gate.py\" --antigravity",
+            "timeout": 120
+          }
+        ]
+      },
+      {
+        "matcher": "view_file|read_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"./hooks/lessons-delivery.py\" post-tool-use --antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 \"./hooks/lessons-delivery.py\" pre-invocation --antigravity",
+        "timeout": 10
+      }
+    ]
+  }
+}

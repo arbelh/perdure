@@ -1,8 +1,8 @@
 ---
 name: list
-description: List all perdure workflows in the current project. Scans
-  perdure/workflows/*.md directly and shows active, parked, completed, and
-  abandoned workflows. Use to see what's in progress, what's done, and what to
+description: List all Perdure workflows in the current project. Scans
+  perdure/workflows/*.md directly and shows open (`in-progress` or `active`),
+  parked, completed and abandoned workflows. Use to see what's in progress, what's done, and what to
   resume.
 disable-model-invocation: true
 disallowed-tools: Edit, Write, NotebookEdit
@@ -11,8 +11,10 @@ disallowed-tools: Edit, Write, NotebookEdit
 # List Workflows
 
 > **Not the same as Claude Code's built-in `/workflows`.** That lists Dynamic
-> Workflow runs (ephemeral in-session scripts). This lists the perdure plugin's
+> Workflow runs (ephemeral in-session scripts). This lists the Perdure plugin's
 > **durable, cross-session workflow state files** under `perdure/workflows/`.
+
+Outside Claude Code, `/perdure:<name>` means the `<name>` skill.
 
 ## Steps
 
@@ -32,7 +34,7 @@ If the directory doesn't exist or is empty: say
 ### 2. Display
 
 ```
-## Active workflows (2)
+## Open workflows (2)
 
 | Slug | Goal | Next step | Updated |
 |------|------|-----------|---------|
@@ -46,7 +48,7 @@ Resume: /perdure:continue <slug> · New: /perdure:start <slug>
 
 ### 3. Staleness hint (soft)
 
-Flag active workflows not updated in >7 days as "stale — resume, park, or close?".
+Flag open workflows not updated in >7 days as "stale — resume, park, or close?".
 Never block or fail — a gentle hint only.
 
 ## Safety rules

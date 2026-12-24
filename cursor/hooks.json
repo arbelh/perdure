@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "python3 hooks/lessons-delivery.py session-start",
+        "timeout": 10
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "python3 hooks/lessons-delivery.py post-tool-use",
+        "matcher": "^(Shell|Read|Write)$",
+        "timeout": 10
+      },
+      {
+        "command": "python3 hooks/rot-lint-gate.py",
+        "matcher": "^Write$",
+        "timeout": 120
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "python3 hooks/lessons-delivery.py post-tool-use",
+        "matcher": "^(Shell|Read|Write)$",
+        "timeout": 10
+      }
+    ],
+    "preCompact": [
+      {
+        "command": "python3 hooks/pre-compact-archive.py",
+        "timeout": 60
+      }
+    ]
+  }
+}

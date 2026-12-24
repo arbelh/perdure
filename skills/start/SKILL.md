@@ -1,6 +1,6 @@
 ---
 name: start
-description: Start a new perdure workflow with a persistent state file. Writes
+description: Start a new Perdure workflow with a persistent state file. Writes
   the plan and the decisions before the first edit, then creates
   perdure/workflows/YYYY-MM-DD-<slug>.md per the records convention and prepares
   the state structure to be updated at each checkpoint. Use at the start of any
@@ -17,9 +17,10 @@ You are creating a persistent workflow state file. This file survives compaction
 session ends, and `/clear` — the work can always be resumed from it, by you, a
 teammate, or a fresh agent reading the repo.
 
-**The loop this starts:** `start` → the work (done however you work
-by judgment; the main session always has the Agent tool) → **review gate**
-(`/perdure:verdict`) → close/archive. One loop, every task shape.
+**The loop this starts:** `start` → the work → **review gate**
+(`/perdure:verdict`) → close. One loop, every task shape.
+
+Outside Claude Code, `/perdure:<name>` means the `<name>` skill.
 
 > **Not a Dynamic Workflow.** Claude Code's built-in Dynamic Workflows (`ultracode`)
 > are ephemeral in-session scripts; this skill creates a **durable state file** that
@@ -57,12 +58,18 @@ The canonical schema (frontmatter keys, recommended sections, statuses, commit
 policy) is `docs/RECORDS-CONVENTION.md` in this plugin, also at
 `references/RECORDS-CONVENTION.md` beside this SKILL.md in a skills-CLI install — defer to it. Concretely:
 
+Create it at the project root: the nearest folder at or above this one that
+holds `perdure/` or `.git`, so the search never goes above the repository top;
+when none does, this folder. That is `archive_root` in `scripts/_paths.py`, and
+from there `project_root`, which `new-lesson.py`, `next-adr-id.py` and the
+lessons hooks use, finds the record too.
+
 ```bash
 mkdir -p perdure/workflows
 ```
 
-When the session's folder is the home folder, this is `~/perdure/workflows/`:
-the notes stay in `~/perdure`, and the report says so.
+When that root is the home folder, this is `~/perdure/workflows/`: the notes
+stay in `~/perdure`, and the report says so.
 
 Write `perdure/workflows/<YYYY-MM-DD>-<slug>.md`:
 
@@ -70,8 +77,8 @@ Write `perdure/workflows/<YYYY-MM-DD>-<slug>.md`:
 ---
 workflow: <slug>
 status: in-progress
-started: <ISO 8601>
-updated: <ISO 8601>
+started: <ISO 8601 with its UTC offset, e.g. 2026-12-17T09:00:00-08:00>
+updated: <ISO 8601 with its UTC offset>
 ---
 
 # Goal
@@ -93,16 +100,20 @@ updated: <ISO 8601>
 <the first next step from step 1>
 
 # Review
-<empty until the review gate runs>
+(empty until the review gate runs; see docs/RECORDS-CONVENTION.md)
 
 # Outcome
 ```
 
-If the file already exists, never overwrite it: when it is this task's record,
-continue in it (`/perdure:continue <slug>`); otherwise derive a different slug.
+Before creating, look for `perdure/workflows/*-<slug>.md` on any date, and in
+the `<YYYY>/` folders. Never overwrite an existing file. When it is this task's
+record, continue in it as the continue skill does: read it, say the
+`Resumed from Perdure: …` line, and go on from `# Next step`. Otherwise derive
+a different slug. The scaffolder refuses only today's file.
 
-These sections are the recommended shape, not a validation gate — real workflow
-files are freeform markdown, and that's fine. Update at checkpoints, not every turn.
+These sections are the recommended shape; the one check is that `# Plan` holds
+checkbox items. Real workflow files are freeform markdown otherwise, and that's
+fine. Update at checkpoints, not every turn.
 
 Workflow files are **committed by default** — they are the context a checkout
 carries for whoever picks the work up next. (Archives are the opt-in privacy
@@ -136,7 +147,8 @@ can read them. Tell me what is confidential and I'll leave it out."
 
 Run `/perdure:verdict <slug>` first. Tests and type-checks are necessary but
 not sufficient; the reviewer catches what they miss. The verdict lands in
-`# Review`, and an empty `# Review` on a completed record is a gate violation.
+`# Review`, and a `# Review` that states no verdict or recorded skip is a gate
+violation; prose is not read.
 To skip consciously, record `Review: skipped — <reason>` in its place; the
 skip becomes part of the record. A plan that is dropped is closed as
 abandoned, with one line on why. The closer's `--abandon "<why>"` also
@@ -158,11 +170,16 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/new-workflow.py" <slug> --goal "<goal>" \
 ```
 
 Same schema, no model involvement, refuses to overwrite (exit 2 if exists).
+It writes under `--root` (default: the current folder), so run it from the
+project root or pass `--root <project root>`.
 `--plan` and `--decision` repeat. Left out, `--plan` keeps the placeholder line
 and the script says so on stderr — the lint then reports it as `placeholder`.
+Left out, `--next` likewise leaves `(fill — the resume point)`, which the lint
+reports.
 
 ## Safety rules
 
 - **Never overwrite** an existing workflow file
 - **Single writer** during active work; updates at checkpoints, concise entries
-- **Idempotent**: same slug twice → detect and refuse
+- **One record per task**: the same slug means continuing in the existing
+  record, never a second one

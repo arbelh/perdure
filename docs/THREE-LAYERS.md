@@ -1,23 +1,25 @@
 # Three layers
 
-A perdure checkout carries three kinds of content. Each is produced a different
+A Perdure checkout carries three kinds of content. Each is produced a different
 way, fails a different way, and deserves a different degree of trust. Keeping
 them apart is what lets the plugin report something checkable about the trail,
 instead of only storing it.
 
 | Layer | What it holds | Who produces it | In one word | Command |
 |---|---|---|---|---|
-| **Asserted** | records, ADRs, archives | whoever did the work | *intent* | `/perdure:list` |
+| **Asserted** | records, decision records (ADRs), lessons, archives | whoever did the work | *intent* | `/perdure:list`, `/perdure:decisions` |
 | **Observed** | the sessions that ran | the `raw` skill, from Claude Code's session files | *denominator* | `/perdure:raw` |
-| **Derived and checked** | HANDOFF, lint, coverage | scripts the model runs at each step | *verification* | `/perdure:handoff` |
+| **Derived and checked** | HANDOFF, lint, coverage | scripts: the close runs the lint, the closer and the page generator; coverage runs when asked | *verification* | `/perdure:handoff`, `/perdure:coverage` |
 
 ---
 
 ## Asserted: what someone wrote down
 
 **What it is.** Workflow records under `perdure/workflows/`, decision records
-under `perdure/decisions/`, and session archives. Prose and frontmatter written
-during the work, by a model or a person.
+under `perdure/decisions/`, session archives, and lessons under
+`perdure/lessons/`: short claims about how something behaves, written at a
+record's close and shown to later agents as unverified hints. Prose and
+frontmatter written during the work, by a model or a person.
 
 **What it is for.** What a diff cannot show. A diff shows what changed. A record
 says why, what was ruled out and on what grounds, and what is still open. The
@@ -47,8 +49,10 @@ population.
 
 **How it is produced.** `/perdure:raw` reads Claude Code's session files for the
 current project and appends what it finds. `--verify` re-checks the hashes and
-reports sessions that have gone missing. Labels are sanitised before they are
-written, so a session title cannot inject content into the index.
+reports sessions that have gone missing. Labels (branch names, tool versions,
+entrypoints, models) are sanitised before they are written: anything that is
+not a short identifier, or that looks like an absolute path, is replaced by a
+digest.
 
 **Limits.** The sweep reads the sessions started in the project's folder, a
 subfolder of it, or a worktree under it. Work done on one repository from a
@@ -59,9 +63,11 @@ low count as a finding.
 
 **Across tools.** Records and checks run in every tool the skills reach. This
 layer adds a denominator on top: with it, coverage becomes a number rather than
-a claim. The reader ships for Claude Code's session files, and the index holds
-only ids, timestamps, hashes and counts, so a reader for another tool's store
-feeds the same file.
+a claim. The reader ships for Claude Code's session files. The index holds ids,
+timestamps, hashes, counts, byte sizes and short labels (branch names, tool
+versions, entrypoints, models), so a reader for another tool's store feeds the
+same file. It is committed: the labels, branch names included, leave the
+machine when you push.
 
 ---
 
@@ -71,6 +77,9 @@ feeds the same file.
 
 - `scripts/rot-lint.py` compares fields the convention defines against each
   other and against git, and ends every run with a per-check coverage table.
+  With `--lessons` it checks lessons instead: their structure, whether the text
+  they anchor to is still there, their delivery cutoff, their triggers and their
+  wording. Whether a lesson's claim is true is not something it can check.
 - `scripts/handoff.py` writes `perdure/HANDOFF.md` from the records alone.
   `--check` regenerates the page and compares content, so it reports a
   difference whether the records moved or the page was hand-edited.
@@ -88,16 +97,17 @@ notice, and each is something a script reports.
 **How it is produced.** By scripts, from the two layers above. Python 3 and git
 are enough to run them, and in practice the model does: the lifecycle skills
 call the lint, the closer and the HANDOFF generator at the right moments, and
-under Claude Code the close-gate hook re-runs the lint on its own when a record
-closes.
+in Claude Code, Codex, Antigravity, Cursor and Grok CLI the close-gate hook
+re-runs the lint on its own when a record closes.
 
 **Limits.** Every check has a scope, and this layer prints its own. A check
 whose precondition a record does not meet is reported `n/a`. A check the tool
 could not evaluate is reported `unchecked`, with the reason and the records
-named. No check reads prose, so a contradiction stated only in prose is not
-detected. The review gate recognises a short English list of pending markers in
-the `# Review` body; an equivalent marker in another language is not
-recognised. A pass with no findings means no contradictions among the checks
+named. No check looks for a contradiction in prose, so one stated only in prose
+is not detected. The review gate reads a short English list of verdicts and
+pending markers in `# Review`, in explicit forms only (ADR-016): at close, a
+verdict in prose or in another language is refused, with the line to add; the
+lint reads a closed record leniently. A pass with no findings means no contradictions among the checks
 that ran, and the table says which those were.
 
 ---
@@ -108,7 +118,7 @@ Trust runs one way:
 
 ```
   ASSERTED  ──────────────►  DERIVED AND CHECKED
-  (records)                  (lint, HANDOFF, --check)
+  (records, lessons)         (lint, HANDOFF, --check)
       ▲                              ▲
       │                              │
       └──── OBSERVED ────────────────┘
@@ -147,11 +157,12 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.py" . --check
 Each takes the project root, not the plugin directory, and each reports what it
 could not do alongside what it found.
 
-Two habits keep the layers honest. Cite the session id in a record's
-frontmatter, which moves a session from *unexplained* to *cited*. And use the
+Two habits keep the layers honest. Cite the session ids in a record's
+frontmatter (`sessions:`, in the convention's schema), which moves a session
+from *unexplained* to *cited*. And use the
 convention's status vocabulary, since the review gate keys on it and skips a
 record whose status it cannot classify.
 
-`RECORDS-CONVENTION.md` has the record format and the full list of checks; the
-releases page lists each release. A pass means exactly
-what it says, and the table says what it checked.
+`RECORDS-CONVENTION.md` has the record format and the checks (*Extensions*);
+[the releases page](https://github.com/arbelh/perdure/releases) lists each
+release. A pass means exactly what it says, and the table says what it checked.

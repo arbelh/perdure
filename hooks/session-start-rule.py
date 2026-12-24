@@ -28,13 +28,30 @@ past the byte limit, is judged differently here than in Codex.
 Off switches are Codex's own: leave the hook untrusted in /hooks, or remove
 the plugin. Fail-open: any error prints nothing and exits 0, because a
 session must never fail to start over this hook.
+
+Lessons (4.5.0): after the rule, or alone when an instructions file already
+carries the rule, it prints the index of the project's lessons
+(perdure/lessons/, scripts/_lessons.py), fenced as data and starting with
+`[perdure lessons]`. Unlike Claude Code's index it keeps the lessons tied only
+to paths, since Codex gets no per-tool delivery in this release. The index is
+built under a 1.5 s budget, backed by a timer: when it fails or runs slow, the
+rule still prints, alone or with one line saying the index stopped.
+`"lessons": false` in ~/.claude/perdure-preferences.json, or PERDURE_LESSONS=
+off (0, false) in the environment, turns the index off and leaves the rule.
+With `"lessons-log": true` it appends one session-start row to
+~/.claude/perdure-lessons-log.jsonl (counts and ids, no lesson text), with
+`host` `codex` (PLUGIN_ROOT set, as Codex sets it for this hook).
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+import time
 from pathlib import Path
+
+T0 = time.monotonic()
+HARD_STOP_S = 2.0                       # the timer behind the index's 1.5 s budget
 
 BEGIN = "<!-- perdure-records:begin -->"
 END = "<!-- perdure-records:end -->"
@@ -54,6 +71,107 @@ def rule_text(root: Path) -> str:
     text = (root / "templates" / "AGENTS.user.md").read_text(encoding="utf-8")
     start = text.index(BEGIN) + len(BEGIN)
     return text[start:text.index(END, start)].strip()
+
+
+class _Stop(BaseException):
+    """The backstop timer fired while the index was being built."""
+
+
+def _alarm(seconds):
+    """Arm a timer that raises _Stop in the main thread; returns a disarm
+    function (a no-op where signals or timers are unavailable)."""
+    try:
+        import signal
+        if not hasattr(signal, "setitimer"):
+            return lambda: None
+
+        def fire(signum, frame):
+            raise _Stop()
+        old = signal.signal(signal.SIGALRM, fire)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+
+        def disarm():
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+        return disarm
+    except Exception:
+        return lambda: None
+
+
+def lessons_index(cwd: Path, event: dict, used: int = 0) -> str:
+    """The lessons index for the project above cwd (4.5.0), from
+    scripts/_lessons.py, or '' (no perdure/lessons/, lessons off, any error).
+    Codex gets the index only: no per-tool delivery in this release, so it
+    tells the model to read a lesson's file before relying on it, and keeps
+    the lessons tied only to paths. Built under the budget and a timer: past
+    them it returns one line saying the index stopped. `used` is the size of
+    what precedes it (the rule): the whole output stays within
+    _lessons.CONTEXT_CHARS, under Codex's and Claude Code's 10,000-character
+    cap on hook context."""
+    v = os.environ.get("PERDURE_LESSONS")
+    if isinstance(v, str) and v.strip().lower() in ("off", "0", "false"):
+        return ""
+    mod, root, rows = None, None, []
+    disarm = _alarm(max(0.2, HARD_STOP_S - (time.monotonic() - T0)))
+    try:
+        import importlib.util
+        for base in (plugin_root(), Path(__file__).resolve().parent.parent):
+            cand = base / "scripts" / "_lessons.py"
+            if cand.is_file():
+                spec = importlib.util.spec_from_file_location("_lessons", cand)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                break
+        else:
+            return ""
+        if not mod.lessons_enabled():
+            return ""
+        root = mod.find_root(cwd)
+        if root is None:
+            return ""
+        stats = {}
+        text = mod.index_text(root, per_tool=False, budget=mod.Budget(mod.BUDGET_S, start=T0), stats=stats,
+                              chars=max(0, mod.CONTEXT_CHARS - used))
+        disarm()
+        row = _row(mod, event, root)
+        row.update(source=event.get("source") if isinstance(event.get("source"), str) else None,
+                   shown=stats.get("shown", 0), path_only_omitted=0, withheld=stats.get("withheld", 0),
+                   malformed=stats.get("malformed", 0), total=stats.get("total", 0))
+        rows.append(row)
+        if stats.get("stopped"):
+            rows.append(dict(_row(mod, event, root), error="BudgetExceeded", where="index"))
+        return text
+    except _Stop:
+        disarm()
+        if mod is not None and root is not None:
+            rows.append(dict(_row(mod, event, root), error="HardStop", where="index"))
+        return ("[perdure lessons] The lessons index stopped at its time budget; read perdure/lessons/ "
+                "directly if a lesson matters to this task.") if root is not None else ""
+    except BaseException as e:
+        disarm()
+        if mod is not None and hasattr(mod, "utc_now"):
+            rows.append(dict(_row(mod, event, root), error=type(e).__name__, where="index"))
+        return ""
+    finally:
+        disarm()
+        try:
+            if rows and mod is not None and mod.log_enabled():
+                mod.append_log(rows)
+        except BaseException:
+            pass
+
+
+def _row(mod, event: dict, root) -> dict:
+    """A log row's common fields. `host` is `codex` when PLUGIN_ROOT is set,
+    which Codex sets for this hook (codex-session-start.json runs it as
+    ${PLUGIN_ROOT}), so the shadow run tells Codex's rows from Claude Code's,
+    which carry no host."""
+    row = {"ts": mod.utc_now(), "v": mod.plugin_version(), "event": "session-start",
+           "session": mod.log_id(event.get("session_id")), "agent": mod.log_id(event.get("agent_id")),
+           "tool_use": None, "repo": str(root) if root is not None else None}
+    if os.environ.get("PLUGIN_ROOT"):
+        row["host"] = "codex"
+    return row
 
 
 def read(path: Path) -> str:
@@ -112,12 +230,25 @@ def main() -> int:
         if source is not None and source not in SOURCES:
             return 0
         cwd = Path(event.get("cwd") or os.getcwd()).resolve()
-        if any(BEGIN in text for text in instruction_texts(cwd)):
-            return 0
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": rule_text(plugin_root()),
-        }}))
+        parts = []
+        if not any(BEGIN in text for text in instruction_texts(cwd)):
+            try:
+                parts.append(rule_text(plugin_root()))
+            except Exception:
+                pass
+        try:
+            joined = "\n\n".join(parts)
+            used = len(joined.encode("utf-16-le", "surrogatepass")) // 2 + (2 if parts else 0)
+            index = lessons_index(cwd, event, used=used)          # UTF-16 units, as the cap counts
+        except BaseException:
+            index = ""                   # the rule never waits on the index
+        if index:
+            parts.append(index)
+        if parts:
+            sys.stdout.write(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": "\n\n".join(parts),
+            }}))
     except Exception:
         pass
     return 0

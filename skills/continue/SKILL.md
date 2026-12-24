@@ -1,6 +1,6 @@
 ---
 name: continue
-description: Resume a previously started perdure workflow. Reads the workflow's
+description: Resume a previously started Perdure workflow. Reads the workflow's
   persistent state file, re-injects its plan, findings, decisions, and current step
   into the conversation so the session can continue where it left off — even
   after compaction, /clear, or a new session. Use when coming back to a task
@@ -14,10 +14,12 @@ argument-hint: "[slug]"
 
 
 You are restoring a workflow's state so work can continue.
+Outside Claude Code, `/perdure:<name>` means the `<name>` skill.
 
 ## Arguments
 - `$1` — the workflow slug (or partial match). Example: `add-jwt-refresh`
-- If no argument, scan `perdure/workflows/*.md` for active workflows and ask which to resume.
+- If no argument, scan `perdure/workflows/*.md` for open workflows (`in-progress`,
+  `active` or `parked`) and ask which to resume.
 
 ## Steps
 
@@ -47,7 +49,9 @@ You are restoring a workflow's state so work can continue.
 ### 3. Check status
 - If `status: completed` or `status: abandoned`: warn the user and ask whether to
   reopen (changes status back to `in-progress`) or just display the state
-- If `status: in-progress`: proceed with resumption
+- If `status: in-progress` (or its alias `active`): proceed with resumption.
+- If `status: parked`: resume it, set `in-progress` in step 5, and say so in the
+  resume line.
 
 ### 3b. Check the plan
 - If `# Plan` still holds the scaffold placeholder or has no items, write the
@@ -65,7 +69,7 @@ resume line: the task in a few words (the slug, or the goal shortened) and
 the record's `# Next step`:
 
 ```
-Resumed from perdure: <task>, next: <next step>
+Resumed from Perdure: <task>, next: <next step>
 
 ## Resuming workflow: <slug>
 
@@ -98,15 +102,27 @@ Ready to continue? I'll pick up from "<next step>".
 ```
 
 ### 5. Update metadata
-- Update the `updated:` timestamp in the workflow file's frontmatter
+- Update the `updated:` timestamp only when the record is open, or was just
+  reopened. Never edit a terminal record that is only being displayed.
 - If status was changed from completed/abandoned → in-progress, note the reopen
-  under `# Decisions` AND annotate the existing `# Review` verdict block as
-  `(pre-reopen)` — re-completing this workflow requires a NEW verdict (or a new
-  recorded skip) covering the post-reopen work, per docs/RECORDS-CONVENTION.md.
-  (Terminal files are normally immutable — prefer a new file, adding a
-  `continued-by:` link to the old one per the convention; reopen only when the
-  user explicitly chooses it. The convention's other exception is a decision
-  renumbering, in the decide skill's step 5.)
+  under `# Decisions` and add this line, as plain text on one line, at the end
+  of the LAST `# Review` section, below the earlier block, with today's date:
+  `(pre-reopen: the review above covers the work before <YYYY-MM-DD>)`.
+  Closing again needs a new verdict or a new recorded skip below it: the
+  closer and the lint read any line holding `(pre-reopen` as a marker (a
+  heading and the `Verdict` line too; in backticks too, except inside a
+  `- **Field**: …` line other than the Verdict line), and below the last one
+  the closer counts only a stated verdict or a skip (the lint, on a terminal
+  record, any content), never one in a block whose `Reviewed at` is earlier
+  than the date on the marker's line.
+- Terminal files (`completed`/`abandoned`) change in five ways only: a dated
+  correction of a status or claim that lies (the convention's *Correcting a
+  record*); a `supersedes:` or `continued-by:` link; a decision renumbering
+  (the decide skill's step 5); the recorded skip the closer adds with
+  `--skip-review` to a record closed without one; and a reopen to
+  `in-progress` that the user explicitly asks for, which then owes a fresh
+  verdict. Otherwise start a new file to continue the work, and add a
+  `continued-by:` link to the old one.
 
 ### 6. Continue the work
 After resumption, continue from `# Next step` however this session works —

@@ -1,7 +1,7 @@
 {
   "name": "perdure",
-  "version": "4.4.0",
-  "description": "Checked memory skills for AI coding agents. Resume anywhere: any task, any session, any model, from a checkout. One markdown record per task, committed like code and checked like code, with a lint, a review gate, decision records, a generated HANDOFF page, and session archives.",
+  "version": "4.5.0",
+  "description": "Checked memory skills for AI coding agents. Resume anywhere: any task, any session, any model, from a checkout. One markdown record per task, committed like code and checked like code, with a lint, a review gate, decision records, a generated HANDOFF page, session archives, and short lessons from past work delivered as unverified hints.",
   "author": {
     "name": "Arbel Hakopian",
     "url": "https://github.com/arbelh"
@@ -15,9 +15,9 @@
     "./hooks/codex-session-start.json"
   ],
   "interface": {
-    "displayName": "perdure",
-    "shortDescription": "Committed records your agents can trust: start, work, verdict, close — resume with any model.",
-    "longDescription": "perdure keeps one markdown record per task in your repository — what was decided, what was set aside, what is still open — and checks it with a deterministic lint, a review gate and a generated HANDOFF page. Fourteen skills cover the lifecycle; the checks run with Python 3 from any checkout.",
+    "displayName": "Perdure",
+    "shortDescription": "Committed records the next session resumes from, checked like code: start, work, verdict, close.",
+    "longDescription": "Perdure keeps one markdown record per task in your repository — what was decided, what was set aside, what is still open — and checks it with a deterministic lint, a review gate and a generated HANDOFF page; short lessons from past work reach later agents as unverified hints. Fifteen skills cover the lifecycle; the checks run with Python 3 from any checkout.",
     "developerName": "Arbel Hakopian",
     "category": "Productivity",
     "capabilities": [
@@ -27,7 +27,7 @@
     ],
     "defaultPrompt": [
       "Read perdure/HANDOFF.md and tell me where this project stands",
-      "Start a perdure record for this task and keep it updated as we work"
+      "Start a Perdure record for this task and keep it updated as we work"
     ]
   }
 }

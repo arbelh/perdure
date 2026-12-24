@@ -8,7 +8,8 @@ description: Check the records against the population of sessions — how much o
 
 # Coverage — records checked against what actually ran
 
-Reads the session index that `raw` builds.
+Reads the session index that `raw` builds, which holds Claude Code sessions
+only. Outside Claude Code, `/perdure:<name>` means the `<name>` skill.
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/coverage.py" --root .
@@ -18,7 +19,7 @@ Without `${CLAUDE_PLUGIN_ROOT}`, the script sits in the plugin checkout's root
 `scripts/` directory (Codex keeps the whole checkout), or in `scripts/`
 beside this SKILL.md (skills CLI).
 
-Requires the session index (`/perdure:raw` first). Three buckets, in
+Requires the session index (`/perdure:raw` first). Four buckets, in
 descending strength of evidence:
 
 - **CITED** — a record's *frontmatter* names the session id. Checkable.
@@ -37,18 +38,19 @@ descending strength of evidence:
    a one-line fix), or a question or brainstorm that decides nothing."
    Many sessions in a healthy project are exactly that and legitimately have no
    record. This tool cannot know which; that judgement is the reader's.
-2. **Say which numbers are checkable.** CITED is evidence. OVERLAPPING is a
-   hint, and must be described as one.
+2. **Say which numbers are checkable.** CITED is evidence. WEAK (a body
+   mention or a time overlap) is a hint, and must be described as one.
 3. **Read records-without-sessions carefully.** The population is the
    sessions started in the project's folder, a subfolder of it, or a worktree
    under it. Records describe a *repository*, and one session routinely edits
    a repo other than the one it started in. Work done from a session started
    elsewhere is invisible here. Say so rather than implying records are
    missing.
-4. **To make coverage checkable**, add the session id to a record's frontmatter:
-   `sessions: <id>`. Until records cite sessions, only the heuristic is
-   available and the honest answer is "not established".
+4. **To make coverage checkable**, add the session ids to a record's
+   frontmatter, full or their first 8 characters, on one line:
+   `sessions: 3f2a9c1d, 7be04e11`. Until records cite sessions, only the
+   heuristic is available and the honest answer is "not established".
 
-`--strict --min-prompts N` exits 1 on unexplained sessions with at least N
-prompts, for CI. The bar is explicit on purpose: there is no defensible
+`--strict` exits 1 on unexplained sessions with at least `--min-prompts`
+prompts (default 2). Pass the bar explicitly in CI: there is no defensible
 universal threshold for "this should have been recorded".

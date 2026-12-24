@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="690" viewBox="0 0 360 690">
+<rect width="360" height="690" fill="#ffffff"/>
+<text x="180" y="36" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#111111">The record travels with the code.</text>
+<text x="180" y="62" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="15" fill="#444">The next session starts where</text>
+<text x="180" y="82" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="15" fill="#444">the last one stopped.</text>
+<text x="30" y="118" font-family="Inter, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#1A73E8" letter-spacing="2">WITH PERDURE</text>
+<rect x="30" y="130" width="300" height="50" rx="25" fill="#1A73E8"/><text x="180" y="162" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#fff">WORK + RECORD</text>
+<line x1="180" y1="182" x2="180" y2="195" stroke="#111111" stroke-width="3"/><polygon points="173,193 180,204 187,193" fill="#111111"/>
+<rect x="30" y="206" width="300" height="50" rx="25" fill="#fff" stroke="#777777" stroke-width="2.5" stroke-dasharray="9 7"/><text x="180" y="238" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#111111">SESSION ENDS</text>
+<line x1="180" y1="258" x2="180" y2="271" stroke="#111111" stroke-width="3" stroke-dasharray="6 5"/><polygon points="173,269 180,280 187,269" fill="#111111"/>
+<rect x="30" y="282" width="300" height="50" rx="25" fill="#188038"/><text x="180" y="314" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#fff">CONTINUE</text>
+<text x="30" y="368" font-family="Inter, Helvetica, Arial, sans-serif" font-size="18" fill="#188038">✔ any model</text>
+<text x="30" y="418" font-family="Inter, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#59636E" letter-spacing="2">WITHOUT PERDURE</text>
+<rect x="30" y="430" width="300" height="50" rx="25" fill="#1A73E8"/><text x="180" y="462" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#fff">WORK</text>
+<line x1="180" y1="482" x2="180" y2="495" stroke="#111111" stroke-width="3"/><polygon points="173,493 180,504 187,493" fill="#111111"/>
+<rect x="30" y="506" width="300" height="50" rx="25" fill="#fff" stroke="#777777" stroke-width="2.5" stroke-dasharray="9 7"/><text x="180" y="538" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#111111">SESSION ENDS</text>
+<line x1="180" y1="558" x2="180" y2="571" stroke="#111111" stroke-width="3" stroke-dasharray="6 5"/><polygon points="173,569 180,580 187,569" fill="#111111"/>
+<rect x="30" y="582" width="300" height="50" rx="25" fill="#C5221F"/><text x="180" y="614" text-anchor="middle" font-family="Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#fff">CONTEXT GONE</text>
+<text x="30" y="668" font-family="Inter, Helvetica, Arial, sans-serif" font-size="18" fill="#C5221F">✗ re-explain</text>
+</svg>

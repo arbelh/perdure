@@ -1,5 +1,5 @@
 {
-  "description": "perdure plugin hooks. PreCompact auto-archives the session before /compact, gated by ~/.claude/perdure-preferences.json (auto-archive-before-compact, default off). PostToolUse runs the record-rot lint when an Edit/Write lands on a perdure/workflows/*.md record whose status is terminal or near-terminal (closed/done/finished earn a vocabulary correction), regenerates a stale generator-stamped perdure/HANDOFF.md host-side after such an edit (never creates one, never overwrites a hand-written page; opt-out via handoff-regen-at-close, default on), and warns on direct edits to that derived page — advisory, silent when clean, opt-out via rot-lint-at-close (default on).",
+  "description": "perdure plugin hooks. PreCompact auto-archives the session before /compact, gated by auto-archive-before-compact under preferences in ~/.claude/perdure-preferences.json (off while the key is missing; /perdure:install writes true). PostToolUse runs the record-rot lint when an Edit/Write lands on a perdure/workflows/*.md record whose status is terminal or near-terminal (closed/done/finished earn a vocabulary correction), regenerates a stale generator-stamped perdure/HANDOFF.md host-side after an edit to a terminal record (the hook never creates one and never overwrites a hand-written page; the closer rebuilds it at every close; opt-out via handoff-regen-at-close, default on, which also stops the closer's page), lints an edited perdure/lessons/*.md lesson, and warns on an agent's direct edit of that derived page — advisory; silent when the record is clean, was closed by the closer and the page is current; opt-out via rot-lint-at-close under preferences (default on). Lessons (lessons-delivery.py): SessionStart (startup, clear, compact, and Grok CLI's new; never resume, whose restored history already holds the index; in Grok CLI the index goes out with the first read or command, since Grok reads no context from SessionStart) prints the index of the project's perdure/lessons/ as unverified hints and, on compact and clear, resets the session's delivered set; PostToolUse on Read, Bash and MCP tools adds the full matching lessons, three at most per call and ten per session segment, each once per segment, fenced as data under a 1.5 s budget and a 9,000-character budget per output — silent without perdure/lessons/, opt-out via lessons (default on) or PERDURE_LESSONS=off, an opt-in local log via lessons-log (default off), and silent under Codex, which gets the index from codex-session-start.json.",
   "hooks": {
     "PreCompact": [
       {
@@ -7,6 +7,18 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/pre-compact-archive.py\""
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact|new",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/lessons-delivery.py\" session-start",
+            "timeout": 10
           }
         ]
       }
@@ -19,6 +31,16 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/rot-lint-gate.py\"",
             "timeout": 120
+          }
+        ]
+      },
+      {
+        "matcher": "^(Read|Bash|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/lessons-delivery.py\" post-tool-use",
+            "timeout": 10
           }
         ]
       }

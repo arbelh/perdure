@@ -52,7 +52,6 @@ import os
 import re
 import shlex
 import stat
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -74,6 +73,12 @@ _di_spec = importlib.util.spec_from_file_location(
     "_decision_ids", Path(__file__).resolve().parent / "_decision_ids.py")
 di = importlib.util.module_from_spec(_di_spec)
 _di_spec.loader.exec_module(di)
+# the one fence reader (scripts/_review.py): a body `- **Status**:` bullet
+# inside a code fence is an example, never the ADR's status
+_rv_spec = importlib.util.spec_from_file_location(
+    "_review", Path(__file__).resolve().parent / "_review.py")
+rv = importlib.util.module_from_spec(_rv_spec)
+_rv_spec.loader.exec_module(rv)
 
 # The page marks itself as generated, on line 2. An HTML comment, so it does
 # not render; no "--" inside it, which would end a comment early in CommonMark
@@ -138,15 +143,6 @@ def load_lint():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.lint
-
-
-def git(args, cwd):
-    try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
-                           text=True, timeout=20)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
 
 
 def frontmatter(lines):
@@ -219,7 +215,7 @@ class Record:
     def __init__(self, path: Path, root: Path):
         self.path = path
         self.rel = path.relative_to(root)
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = rv.split_lines(path.read_text(encoding="utf-8", errors="replace"))
         fm = frontmatter(lines)
         self.freeform = fm is None or "status" not in fm
         self.status = (fm or {}).get("status", "").strip().lower()
@@ -267,31 +263,122 @@ class Record:
         return f"[`{self.rel}`]({self.href}){asof}"
 
 
-def has_supersessor(text: str) -> bool:
-    """True iff a `superseded-by:` frontmatter key names an actual supersessor.
+def adr_frontmatter(text: str):
+    """(frontmatter lines, index of the first body line) of an ADR; ([], 0)
+    when it has no closed `---` block at the top."""
+    lines = rv.split_lines(text.lstrip("\ufeff"))
+    if lines and lines[0].strip() == "---":
+        for i, line in enumerate(lines[1:200], start=1):
+            if line.strip() == "---":
+                return lines[1:i], i + 1
+    return [], 0
 
-    An EMPTY YAML list (`superseded-by: []`) means nothing supersedes this —
-    it is the value the /perdure:decide template ships, so treating it as a
-    death marker filed every product-created ADR under "Rejected/superseded"
-    (pre-publish verification, 2026-08-31). Same for an empty string, `~`,
-    `null`, or a bare key.
-    """
-    m = re.search(r"^superseded-by:[ \t]*(.*)$", text, re.M)
-    if not m:
-        return False
-    v = re.sub(r"\s*#.*$", "", m.group(1)).strip().strip("\"'").strip()
-    if v == "":
-        # bare key: a BLOCK-form list may follow as indented "- item" lines.
-        # Missing this rendered a genuinely superseded ADR under "Decisions in
-        # force" — the dangerous direction (review 2026-08-31).
-        for line in text[m.end():].splitlines():
-            if not line.strip():
-                continue
-            return bool(re.match(r"^[ \t]+-[ \t]*\S", line))
-        return False
-    if re.fullmatch(r"\[\s*\]", v) or v.lower() in ("~", "null", "none", "-"):
-        return False
-    return True
+
+def _yaml_scalar(v: str) -> str:
+    """A YAML scalar as written: a trailing comment and matching quotes removed."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1].strip()
+    return re.sub(r"\s+#.*$", "", v).strip()
+
+
+def fm_value(fm, key: str) -> str:
+    """The scalar value of a top-level frontmatter key, quotes stripped, its
+    indented continuation lines included (`status: accepted` continued by
+    `  (superseded by ADR-002)` is retired); '' when absent."""
+    v = fm_raw(fm, key)
+    return _yaml_scalar(v) if v else ""
+
+
+def _strip_yaml_comment(v: str) -> str:
+    """A YAML line without its comment: from a `#` at the start or after
+    whitespace, outside quotes."""
+    out, q = [], None
+    for i, c in enumerate(v):
+        if q:
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif c == "#" and (i == 0 or v[i - 1] in " \t"):
+            break
+        out.append(c)
+    return "".join(out)
+
+
+def fm_raw(fm, key: str):
+    """Everything a top-level frontmatter key holds, comments stripped: the
+    rest of its line and every continuation line up to the next top-level key
+    (indented lines, `- ` items, a multi-line flow list, a value on the next
+    line). None when the key is absent."""
+    for i, line in enumerate(fm):
+        m = re.match(rf"{re.escape(key)}:(.*)$", line)
+        if not m:
+            continue
+        parts = [_strip_yaml_comment(m.group(1))]
+        for nxt in fm[i + 1:]:
+            if re.match(r"[A-Za-z0-9_][\w-]*\s*:", nxt):
+                break
+            parts.append(_strip_yaml_comment(nxt))
+        return " ".join(p.strip() for p in parts if p.strip())
+    return None
+
+
+def norm_adr_id(v) -> int | None:
+    """An ADR id as a number, from `ADR-001`, `001`/`1` or a decision's file
+    stem (`2026-09-04-008-slug`); None otherwise. A year is never an id."""
+    ids = adr_ids(v)
+    return ids[0] if ids else None
+
+
+def adr_ids(v) -> list:
+    """Every ADR id a frontmatter value names: `ADR-NNN` anywhere, a decision
+    file stem, or a bare number of up to three digits (never a year)."""
+    v = str(v)
+    # more than six digits is no id (and int() of a 4,300-digit string raises
+    # on Python 3.11+: fifth code review)
+    out = [int(m.group(1)) for m in re.finditer(r"\bADR-(\d{1,6})\b", v, re.I)]
+    rest = re.sub(r"\bADR-\d+\b", " ", v, flags=re.I)
+    for tok in re.split(r"[\s,\[\]\"']+", rest):
+        m = re.fullmatch(r"\d{4}-\d{2}-\d{2}-(\d{1,4})(?:-[\w.-]*)?", tok)
+        if m:
+            out.append(int(m.group(1)))
+        elif re.fullmatch(r"\d{1,3}", tok):
+            out.append(int(tok))
+    return out
+
+
+def has_supersessor(text: str) -> bool:
+    """True iff the frontmatter's `superseded-by:` holds anything at all.
+
+    Read conservatively (outside-model cases, 2026-12-17): any content after
+    the key, comments stripped, through its continuation lines, marks the ADR
+    superseded, unless it is `[]`, `~`, `null`, `none`, `-` or empty — what
+    the /perdure:decide template ships (pre-publish verification,
+    2026-08-31). A comment before the list, a multi-line flow list and a
+    value on the next line all count."""
+    fm, body_at = adr_frontmatter(text)
+    v = fm_raw(fm, "superseded-by")
+    if v is None:
+        # an ADR in the bullet form: `- **Superseded by**: ADR-002`
+        lines = rv.split_lines(text.lstrip("\ufeff"))
+        v = _body_bullet(lines, body_at, r"Superseded[- ]by")
+    return re.sub(r"\s+", "", v).strip("\"'").lower() not in ("", "[]", "~", "null", "none", "-", "—", "–", "n/a")
+
+
+def _body_bullet(lines, start: int, label: str) -> str:
+    """A `- **<label>**: value` bullet in the body, outside code fences and
+    HTML comments (outside-model cases, 2026-12-17: a commented `Accepted`
+    overrode the visible status), read with the review gate's scanner."""
+    s = rv.scan(lines)
+    pat = re.compile(rf"^-\s*\*\*{label}\**[:*\s]*\**:?\s*(.+)$", re.I)
+    for n in range(start + 1, len(lines) + 1):
+        if not s.text_line(n):
+            continue
+        m = pat.match(s.vis[n])
+        if m:
+            return _yaml_scalar(m.group(1).strip().rstrip("*").strip())
+    return ""
 
 
 def adr_id_title(text: str, stem: str):
@@ -302,7 +389,7 @@ def adr_id_title(text: str, stem: str):
     is "?" when neither place holds one; the title falls back to the stem."""
     if text.startswith("\ufeff"):
         text = text[1:]
-    lines = text.splitlines()
+    lines = rv.split_lines(text)
     fm_lines, body = [], 0
     if lines and lines[0].strip() == "---":
         for i, line in enumerate(lines[1:80], start=1):
@@ -310,7 +397,7 @@ def adr_id_title(text: str, stem: str):
                 fm_lines, body = lines[1:i], i + 1
                 break
     h1 = di.first_h1(lines[body:])
-    m = re.match(r" {0,3}#[ \t]+ADR-(\d+):[ \t]*(.+)$", h1, re.I) if h1 else None
+    m = re.match(r" {0,3}#[ \t]+ADR-(\d{1,6}):[ \t]*(.+)$", h1, re.I) if h1 else None
     if m:
         return m.group(1), m.group(2).strip()
     # YAML frontmatter form (what the /perdure:decide template writes)
@@ -321,28 +408,37 @@ def adr_id_title(text: str, stem: str):
 
 
 def collect_adrs(root: Path):
-    """Parse ADRs (bullet-metadata or YAML form) into (id, title, status, date)."""
+    """Parse ADRs (YAML frontmatter or bullet-metadata form) into (id, title,
+    class, status text, date, path). The frontmatter's `status:` and `date:`
+    come first, quotes stripped, continuation lines included; a body
+    `- **Status**:` bullet only when the frontmatter has none, and never one
+    inside a code fence or an HTML comment (outside-model cases, 2026-12-17:
+    a fenced example, a commented bullet and a stray body bullet each
+    overrode the frontmatter). An ADR is superseded when its status or its
+    `superseded-by:` (or `- **Superseded by**:` bullet) says so, or when an
+    accepted or superseded ADR names it in `supersedes:` (or a
+    `- **Supersedes**:` bullet)."""
     adrs = []
     ddir = root / "perdure" / "decisions"
     if not ddir.is_dir():
         return adrs
+    rows = []
     for p in sorted(ddir.glob("*.md")):
-        if p.name == "INDEX.md":
+        if p.name == "INDEX.md" or not p.is_file():
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
         aid, title = adr_id_title(text, p.stem)
-        sm = re.search(r"^-\s*\*\*Status\**[:*\s]*\**:?\s*(.+)$", text, re.M) or \
-             re.search(r"^status:\s*(.+)$", text, re.M)
-        dm = re.search(r"^-\s*\*\*Date\**[:*\s]*\**:?\s*([\d-]+)", text, re.M) or \
-             re.search(r"^date:\s*([\d-]+)", text, re.M)
-        raw = sm.group(1).strip().rstrip("*").strip() if sm else ""
+        fm, body_at = adr_frontmatter(text)
+        lines = rv.split_lines(text.lstrip("\ufeff"))
+        raw = fm_value(fm, "status") or _body_bullet(lines, body_at, "Status")
+        date = fm_value(fm, "date") or _body_bullet(lines, body_at, "Date")
+        dm = re.match(r"[\d-]+", date)
         low = raw.lower()
-        # Classify on the WHOLE status text plus superseded-by markers anywhere
-        # in the file: "Accepted (superseded by ADR-9)" is NOT in force, and a
-        # first-word parse rendered exactly that under "in force" (review
-        # 2026-08-26). ADRs are not rot-linted; parse conservatively instead.
-        if any(k in low for k in ("superseded", "rejected", "deprecated")) or \
-           has_supersessor(text):
+        # Classify on the WHOLE status text: "Accepted (superseded by ADR-9)"
+        # is NOT in force, and a first-word parse rendered exactly that under
+        # "in force" (review 2026-08-26). ADRs are not rot-linted; parse
+        # conservatively instead.
+        if any(k in low for k in ("superseded", "rejected", "deprecated")) or has_supersessor(text):
             cls = "dead"
         elif low.startswith("accepted"):
             cls = "accepted"
@@ -350,8 +446,20 @@ def collect_adrs(root: Path):
             cls = "proposed"
         else:
             cls = "unknown"
-        adrs.append((aid, title, cls, raw, dm.group(1) if dm else "",
-                     p.relative_to(root)))
+        sup = fm_raw(fm, "supersedes")
+        if sup is None:                  # the bullet form: `- **Supersedes**: ADR-001`
+            sup = _body_bullet(lines, body_at, "Supersedes")
+        # supersedes: honoured from accepted ADRs and from superseded ones,
+        # so a chain (003 supersedes 002, which superseded 001) keeps 001
+        # retired; a rejected or deprecated ADR retires nothing
+        retiring = cls == "accepted" or "superseded" in low or has_supersessor(text)
+        rows.append([aid, title, cls, raw, dm.group(0) if dm else "", p.relative_to(root),
+                     set(adr_ids(sup)) if (sup and retiring) else set()])
+    superseded = {i for r in rows for i in r[6] if i != norm_adr_id(r[0])}
+    for r in rows:
+        if r[2] in ("accepted", "proposed", "unknown") and norm_adr_id(r[0]) in superseded:
+            r[2] = "dead"
+        adrs.append(tuple(r[:6]))
     return adrs
 
 
@@ -360,7 +468,7 @@ def build(root: Path):
     wdir = root / "perdure" / "workflows"
     records = []
     for p in sorted(wdir.rglob("*.md")):
-        if p.name == "INDEX.md":
+        if p.name == "INDEX.md" or not p.is_file():
             continue
         rec = Record(p, root)
         try:
@@ -380,8 +488,8 @@ def build(root: Path):
     for rec in records:
         rec.touched = rec.updated
         if not rec.touched and in_git:
-            rec.touched = git(["log", "-1", "--format=%ad", "--date=short",
-                               "--", str(rec.rel)], root)
+            rec.touched = pa.git_out(root, ["log", "-1", "--format=%ad", "--date=short",
+                                            "--", str(rec.rel)])
         if not rec.touched:
             try:
                 rec.touched = datetime.date.fromtimestamp(
@@ -395,11 +503,11 @@ def build(root: Path):
             if rec.findings or not rec.updated or not rec.named_files:
                 continue
             existing = [f for f in sorted(rec.named_files)[:20]
-                        if (root / f).exists()]
+                        if pa.path_exists(root / f)]
             if not existing:
                 continue
-            ev = git(["log", "--oneline", f"--since={rec.updated} 23:59",
-                      "--", *existing], root)
+            ev = pa.git_out(root, ["log", "--oneline", f"--since={rec.updated} 23:59",
+                                   "--", *existing])
             if ev:
                 n = len(ev.splitlines())
                 rec.stale_activity = (f"{n} commit(s) touched files this record "
@@ -498,7 +606,7 @@ def project_title(root: Path) -> str:
     real = Path(os.path.realpath(str(root)))
     top = pa.git_top(real)
     if top is not None and os.path.realpath(str(top)) == str(real):
-        common = git(["rev-parse", "--git-common-dir"], str(real))
+        common = pa.git_out(real, ["rev-parse", "--git-common-dir"])
         if common:
             shared = (real / common).resolve()
             if shared.name == ".git" and shared.parent.name:
@@ -666,12 +774,16 @@ def render(root: Path, records, adrs, page_dir: Path):
     def adr_href(rel):
         return os.path.relpath(root / rel, page_dir)
 
-    active_adrs = [a for a in adrs if a[2] in ("accepted", "proposed")]
+    # A proposed ADR is not in force (the decide skill: Active is "currently in
+    # force"); it has its own section, printed only when one exists. Before
+    # 4.5.0 proposals were listed as in force (docs review 2026-12-17).
+    active_adrs = [a for a in adrs if a[2] == "accepted"]
+    proposed_adrs = [a for a in adrs if a[2] == "proposed"]
     dead_adrs = [a for a in adrs if a[2] == "dead"]
     unknown_adrs = [a for a in adrs if a[2] == "unknown"]
     L.append("## Decisions in force (ADRs)")
     L.append("")
-    if not active_adrs and not unknown_adrs:
+    if not active_adrs:
         L.append("- none")
     if active_adrs:
         shown = active_adrs[-12:]
@@ -681,11 +793,24 @@ def render(root: Path, records, adrs, page_dir: Path):
         if len(active_adrs) > len(shown):
             L.append(f"- … plus {len(active_adrs) - len(shown)} older accepted "
                      f"ADR(s) still in force — see `perdure/decisions/`")
+    L.append("")
+    if proposed_adrs:
+        L.append("## Proposed decisions (not in force)")
+        L.append("")
+        for aid, title, _, raw, date, rel in proposed_adrs:
+            L.append(f"- ADR-{aid}: {title} · {excerpt(raw, 80) or 'proposed'}"
+                     f" {date} · [`{rel}`]({adr_href(rel)})")
+        L.append("")
+    # An ADR whose status cannot be read has its own heading, printed only
+    # when one exists: listing it under "in force" asserted what the page
+    # cannot know (outside-model cases, 2026-12-17).
     if unknown_adrs:
+        L.append("## Decisions with an unreadable status")
+        L.append("")
         for aid, title, _, raw, date, rel in unknown_adrs:
             L.append(f"- ADR-{aid}: {title} · **status unparseable** — read "
                      f"[`{rel}`]({adr_href(rel)}); this page asserts nothing about it")
-    L.append("")
+        L.append("")
     L.append("## Rejected / superseded paths — do not re-litigate blind")
     L.append("")
     if dead_adrs:
@@ -779,7 +904,8 @@ def main():
             sys.exit(0)
         print("stale: the committed page does NOT match what the generator "
               "produces from the current records — records changed since it was "
-              "written, or the page was hand-edited. Regenerate.")
+              "written, or, in a checkout shared by concurrent sessions, some "
+              "records are not committed yet. Regenerate.")
         sys.exit(1)
 
     wdir = root / "perdure" / "workflows"

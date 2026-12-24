@@ -30,7 +30,6 @@ import importlib.util
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 # shared project paths: the git top the branch listing runs from
@@ -44,10 +43,10 @@ DECISIONS_REL = Path("perdure") / "decisions"
 # exactly three digits, then "-": the id position of each shape and nothing else
 _DATED = re.compile(r"\A\d{4}-\d{2}-\d{2}(?:-(\d{3})-)?")
 _ID_FIRST = re.compile(r"\A(?:ADR[-_]?)?(\d{3})-", re.I)
-_FM_ID = re.compile(r"""\Aid:[ \t]*["']?(\d+)["']?[ \t]*\Z""")
+_FM_ID = re.compile(r"""\Aid:[ \t]*["']?(?:ADR-)?(\d{1,6})["']?[ \t]*\Z""", re.I)
 # an ATX H1 (up to three spaces of indent), and the ADR id it may carry
 _H1 = re.compile(r" {0,3}#(?:[ \t]|\Z)")
-_H1_ADR = re.compile(r" {0,3}#[ \t]+ADR-(\d+)\b", re.I)
+_H1_ADR = re.compile(r" {0,3}#[ \t]+ADR-(\d{1,6})\b", re.I)
 # a code fence opener or closer: three or more backticks or tildes
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 
@@ -145,10 +144,10 @@ def duplicates(root: Path):
 
 
 def _git(args, top: Path):
-    """(stdout, None) when git succeeds in `top`, else (None, why) — one line."""
+    """(stdout, None) when git succeeds in `top`, else (None, why) — one line.
+    git through _paths.run_git: on `top` only, hardened."""
     try:
-        r = subprocess.run(["git", "-C", str(top), *args], capture_output=True,
-                           text=True, timeout=20)
+        r = _pa.run_git(top, args, timeout=20)
     except FileNotFoundError:
         return None, "git is not installed"
     except Exception as e:

@@ -12,12 +12,13 @@ argument-hint: "[--all] [--reindex] [--tag <tag>] [--workflow <slug>] [--status 
 Read-only by default; `--reindex` is the one action that writes (it rebuilds
 INDEX.md only — never the ADR files themselves). The ADR schema is defined in
 `docs/RECORDS-CONVENTION.md` (also at `references/RECORDS-CONVENTION.md` beside this SKILL.md in a skills-CLI install).
+Outside Claude Code, `/perdure:<name>` means the `<name>` skill.
 
 ## Arguments
 
 | Flag | Effect |
 |------|--------|
-| (none) | Show Active ADRs (what's in force now) |
+| (none) | Show Active ADRs (`accepted`: what's in force now) |
 | `--all` | Show every status section, PLUS decisions recorded in workflow files' `# Decisions` sections (with `{promote}` candidates flagged) |
 | `--reindex` | Rebuild `perdure/decisions/INDEX.md` from the ADR files' frontmatter |
 | `--tag <name>` / `--workflow <slug>` / `--status <name>` | Filters |
@@ -27,7 +28,8 @@ INDEX.md only — never the ADR files themselves). The ADR schema is defined in
 ### 1. Verify prerequisites
 
 ADRs live at `perdure/decisions/`. If no ADR directory exists, report "No decisions recorded yet. Create one:
-`/perdure:decide <slug>`" and exit gracefully.
+`/perdure:decide <slug>`" and exit gracefully, unless `--all` was given: then
+still scan the workflow records' `# Decisions` sections (step 4).
 
 ### 2. Read
 
@@ -38,15 +40,25 @@ missing, or an ADR you touch contradicts its INDEX section, say so and offer
 ### 3. `--reindex` (when requested)
 
 1. Scan every `perdure/decisions/*.md` except INDEX.md; parse frontmatter
-   (`id`, `title`, `status`, `date`, `tags`, `superseded-by`).
+   (`id`, `title`, `status`, `date`, `tags`, `superseded-by`, `supersedes`),
+   as the HANDOFF generator does: quotes stripped; a body `- **Status**:`
+   bullet only when the frontmatter has no `status:`, never one inside a code
+   fence or an HTML comment; `superseded-by` and `supersedes` (or their
+   `- **Superseded by**:` / `- **Supersedes**:` bullets) in scalar, flow or
+   block-list form. An ADR named in the `supersedes:` of an accepted or
+   superseded ADR is superseded, so chains hold.
 2. Validate: 3-digit `id`, status ∈ proposed/accepted/superseded/deprecated/rejected,
-   non-empty title. Report malformed files; skip them.
-3. Rewrite INDEX.md grouped by status (Active = proposed+accepted), newest first,
-   one table row per ADR linking to its file. Show the diff before writing.
+   non-empty title. Report malformed files, and ADRs whose status cannot be
+   read, by name; never file them under Active.
+3. Rewrite INDEX.md grouped by status: Active holds `accepted` ADRs only; a
+   `proposed` ADR is not in force and goes under `## Proposed — not yet in
+   force` (added when the first one appears). One row per ADR linking to its
+   file, ordered by id, oldest first; keep the INDEX frontmatter. Show the diff
+   before writing.
 
 ### 4. `--all` — include workflow decisions
 
-Scan `perdure/workflows/*.md` files' `# Decisions` sections. Show them grouped by
+Scan `perdure/workflows/*.md` and `perdure/workflows/<YYYY>/*.md` files' `# Decisions` sections. Show them grouped by
 workflow with status, after the ADR sections. Flag entries marked `{promote}` as
 promotion candidates (`/perdure:decide <slug>` promotes; `/perdure:close`
 promotes at close per the `auto-promote-decisions` preference: under the default

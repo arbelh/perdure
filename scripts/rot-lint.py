@@ -58,10 +58,25 @@ because it is a fact about the project, not a check of any one record. The
 paths a record names resolve against its project root (the folder holding its
 perdure/), the base handoff.py uses (scripts/_paths.py).
 
+LESSONS (4.5.0). `--lessons` lints lesson files (perdure/lessons/*.md) instead
+of records, with the checks scripts/_lessons.py shares with new-lesson.py:
+structure and required fields (the file name, a source that is a record, the
+4 KB file limit), the claim's length, anchor drift (an anchor's file or text
+gone), a passed review-by date, trigger specificity, and the scan (a secret,
+an invisible or control character, an instruction-like flag, which the hooks
+withhold, or a soft flag not recorded in `flags`). File names and quoted
+lesson text are printed escaped.
+LESSON_CHECKS below is that mode's one list; it prints its own coverage table
+and verdict, and a lesson the hooks withhold is one this mode reports. Files
+under perdure/lessons/ given without the flag are linted as lessons too.
+
 Usage: rot-lint.py [--strict] [record.md ... | project-root | records-dir]
+       rot-lint.py --lessons [--strict] [lesson.md ... | project-root | lessons-dir]
        A project root — any directory holding .git or perdure/ — lints
-       perdure/workflows/*.md and reports zero records when none exist yet;
-       root-level .md files are not read, and a stderr note counts them. Any
+       perdure/workflows/*.md and its <YYYY>/ folders (perdure/workflows/<YYYY>/*.md),
+       and reports zero records when none exist yet;
+       root-level .md files are not read, and a stderr note counts them. A
+       perdure/workflows folder given directly is read the same way. Any
        other directory is linted as a directory OF records: every .md in it,
        INDEX.md excepted. A project's subdirectory holds neither marker and
        is therefore linted as a records directory, not walked up to its root.
@@ -69,7 +84,7 @@ Usage: rot-lint.py [--strict] [record.md ... | project-root | records-dir]
        check described above.
 """
 from __future__ import annotations
-import importlib.util, os, re, subprocess, sys
+import importlib.util, os, re, sys
 from pathlib import Path
 
 # shared status vocabulary (one source of truth across all consumers)
@@ -87,6 +102,11 @@ _di_spec = importlib.util.spec_from_file_location(
     "_decision_ids", Path(__file__).resolve().parent / "_decision_ids.py")
 di = importlib.util.module_from_spec(_di_spec)
 _di_spec.loader.exec_module(di)
+# the one reading of `# Review`, shared with close-workflow.py (4.5.0)
+_rv_spec = importlib.util.spec_from_file_location(
+    "_review", Path(__file__).resolve().parent / "_review.py")
+rv = importlib.util.module_from_spec(_rv_spec)
+_rv_spec.loader.exec_module(rv)
 
 # The one phrase left, and it is a GATE rather than a verdict: it decides
 # whether to ask git, and git supplies the answer. The phrase table that
@@ -102,6 +122,12 @@ DATEISH = re.compile(r"\b(20\d\d-\d\d-\d\d)\b")
 CHECKS = (
     "structure", "conflict-marker", "status-nonascii", "status-vs-git",
     "review-gate-vs-status", "placeholder",
+)
+# The lesson mode's checks (--lessons), in report order: scripts/_lessons.py
+# emits these kinds and no others.
+LESSON_CHECKS = (
+    "lesson-structure", "lesson-claim", "lesson-anchor", "lesson-review-by",
+    "lesson-trigger", "lesson-scan",
 )
 NAME_CAP = 3        # records named in the not-checked block before "… and N more"
 # The one "unchecked" reason that is about the RUN, not the record: no file
@@ -127,34 +153,28 @@ def read_record(path: Path):
     text = path.read_text(encoding="utf-8", errors="replace")
     if text and text[0] == "﻿":
         text = text[1:]
-    return text.splitlines()
+    return rv.split_lines(text)     # at \n only, as the closer splits it (batch 9)
 
 
 def fenced_lines(lines):
-    """Set of 1-based line numbers inside ``` fenced code blocks — completion
-    phrases there are examples/logs, not the record's own state claims."""
-    fenced, in_fence = set(), False
-    for n, l in enumerate(lines, 1):
-        if re.match(r"\s*```", l):
-            in_fence = not in_fence
-            fenced.add(n)          # the fence line itself is not scannable prose
-            continue
-        if in_fence:
-            fenced.add(n)
-    return fenced
+    """Set of 1-based line numbers inside ``` or ~~~ fenced code blocks, the
+    fence lines included: quoted text, not the record's own state claims. The
+    one fence reader, shared with the review gate (scripts/_review.py), so the
+    two cannot read a record's fences differently."""
+    return rv.fenced_lines(lines)
 
 
 def find_heading(lines, name, fenced, regex=False):
     """(line_no, level) of the first H1-H3 `# <name>` heading outside a fence,
     else (None, 0). Fenced headings are quoted text — the README, the docs and
     the install skill all show the scaffold inside ``` blocks."""
+    pat = re.compile(rf"(?:{name if regex else re.escape(name)})\b")
     for n, l in enumerate(lines, 1):
         if n in fenced:
             continue
-        pat = name if regex else re.escape(name)
-        m = re.match(rf"(#{{1,3}})\s+{pat}\b", l)
-        if m:
-            return n, len(m.group(1))
+        h = rv.heading(l)              # the one heading reader (scripts/_review.py)
+        if h and h[0] <= 3 and pat.match(h[1]):
+            return n, h[0]
     return None, 0
 
 
@@ -163,7 +183,8 @@ def section_body(lines, heading_ln, level, fenced):
     at its own level or shallower, fenced lines dropped."""
     out = []
     for n in range(heading_ln, len(lines)):
-        if re.match(rf"#{{1,{level}}}\s+\S", lines[n]):
+        h = None if n + 1 in fenced else rv.heading(lines[n])
+        if h and h[1] and h[0] <= level:
             break
         if n + 1 not in fenced:
             out.append((n + 1, lines[n]))
@@ -197,31 +218,10 @@ def started_date(lines):
     return None
 
 
-def git(args, cwd):
-    try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
-                           text=True, timeout=20)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except Exception:
-        return ""
-
-
-def _exists(p: Path) -> bool:
-    """Path.exists() that answers False instead of raising when the name cannot
-    be a path on this filesystem. pathlib swallows only ENOENT/ENOTDIR/EBADF/
-    ELOOP; a >255-byte segment raises ENAMETOOLONG under Python 3.9 (this
-    machine's /usr/bin/python3, which the close-gate hook runs), and one such
-    backticked token killed a whole run — 0 bytes of stdout, no table, no
-    verdict, hook silently disabled (review 2026-09-04, round 5). A token the
-    filesystem cannot hold does not exist."""
-    try:
-        return p.exists()
-    except (OSError, ValueError):
-        return False
-
-
-def lint_report(path: Path):
-    """Return (findings, coverage, info).
+def lint_report(path: Path, lines=None):
+    """Return (findings, coverage, info). `lines`, when given, is the record's
+    text to judge instead of the file's (the closer lints what it is about to
+    write before it writes anything); `path` still places it in its project.
 
     findings  list of (kind, line, text, line2, text2) — unchanged shape
     coverage  {kind: (state, reason)} for EVERY kind in CHECKS, where state is
@@ -235,7 +235,17 @@ def lint_report(path: Path):
     """
     findings = []
     cov = {}
-    lines = read_record(path)
+    lines = read_record(path) if lines is None else list(lines)
+    big = rv.oversized(lines)
+    if big:
+        # past the reading limits: one finding, nothing else read (fails closed)
+        what, at = big
+        cov = {k: ("unchecked", "the record is past the reading limits") for k in CHECKS}
+        cov["structure"] = ("ran", None)
+        sn, status = find_status(lines[:200])
+        return ([("structure", at, lines[at - 1].strip()[:160] if at <= len(lines) else "", 0,
+                  f"{what} — the record is not read; split it")], cov,
+                {"status_line": sn, "status": status})
     sn, status = find_status(lines)
     fenced = fenced_lines(lines)
     cov["structure"] = cov["conflict-marker"] = ("ran", None)   # need no status
@@ -243,13 +253,15 @@ def lint_report(path: Path):
     # -- unclosed fence: an odd number of ``` fences marks everything after
     #    the stray fence as quoted text and silently suppresses body scanning
     #    (review 2026-08-30) — surface it instead of scanning blind
-    fence_marks = [n for n, l in enumerate(lines, 1)
-                   if l.lstrip().startswith("```")]
-    if len(fence_marks) % 2 == 1:
-        findings.append(("structure", fence_marks[-1],
-                         lines[fence_marks[-1] - 1].strip()[:160], 0,
-                         "unclosed code fence — the rest of the record is "
-                         "treated as quoted text and not scanned"))
+    #    The shared reader names the fence, or the HTML comment, that never
+    #    closes; the closer refuses on the same reading before it reads
+    #    # Review (4.5.0).
+    bad = rv.unreadable(lines)
+    if bad:
+        what, at = bad
+        findings.append(("structure", at, lines[at - 1].strip()[:160], 0,
+                         f"{what} — the rest of the record is hidden from the "
+                         "checks and not scanned"))
 
     # -- conflict markers: an unresolved merge left contradictory claims in the
     #    record (red-team 2026-08-30: a terminal record with <<<<<<< and two
@@ -310,7 +322,7 @@ def lint_report(path: Path):
         # paths the record itself names, that exist in the repo
         cands = set(re.findall(r"`([\w./-]+/[\w.-]+\.\w{2,7})`", "\n".join(lines)))
         named = {m for m in cands
-                 if _exists(repo / m) and not m.startswith("perdure/")}
+                 if pa.path_exists(repo / m) and not m.startswith("perdure/")}
         branches = set(re.findall(r"branch\s+`([\w./-]+)`", "\n".join(lines)))
         if not named and not branches:
             if cands:
@@ -320,7 +332,7 @@ def lint_report(path: Path):
                 # "n/a" (review 2026-09-04: the n/a wording was literally false)
                 cov["status-vs-git"] = ("unchecked", "the paths this record names are "
                                         "absent from the working tree or under perdure/ — git was not asked")
-            elif any(_exists(repo / m) and not m.startswith("perdure/")
+            elif any(pa.path_exists(repo / m) and not m.startswith("perdure/")
                      for m in re.findall(r"`([\w.-][\w./-]*)`", "\n".join(lines))
                      if ".." not in m.split("/")):
                 # the record names something that EXISTS in the working tree but
@@ -337,7 +349,7 @@ def lint_report(path: Path):
             elif (toks := sorted({m for m in re.findall(r"`([\w.-][\w./-]*)`", "\n".join(lines))
                                   if re.search(r"\w", m) and ".." not in m.split("/")
                                   and not m.startswith("perdure/")})) \
-                    and any(git(["log", "--oneline", "-1", "--", *toks[i:i + 20]], repo)
+                    and any(pa.git_out(repo, ["log", "--oneline", "-1", "--", *toks[i:i + 20]])
                             for i in range(0, len(toks), 20)):
                 # the record names a path git HAS history for but the working
                 # tree no longer has — a since-deleted file. Git was asked only
@@ -365,11 +377,11 @@ def lint_report(path: Path):
                 # and boundary (`updated:` and 23:59). The shared property is
                 # that neither leaves the time for git to infer.
                 args += [f"--since={since} 00:00"]
-            evidence = git([*args, "--", *sorted(named)[:20]], repo)
+            evidence = pa.git_out(repo, [*args, "--", *sorted(named)[:20]])
         if not evidence:
             for b in branches:
-                if git(["rev-parse", "--verify", "--quiet", b], repo):
-                    evidence = git(["log", "--oneline", "-4", b], repo)
+                if pa.git_out(repo, ["rev-parse", "--verify", "--quiet", b]):
+                    evidence = pa.git_out(repo, ["log", "--oneline", "-4", b])
                     if evidence:
                         break
         if evidence:
@@ -407,44 +419,38 @@ def lint_report(path: Path):
     #    and nothing deterministic objected. The closer enforces this gate but
     #    hand-flips bypass it; this check closes the hole for the hook, the
     #    closer, and the HANDOFF generator at once.
-    rv_ln, rv_lvl = next(((n, len(m.group(1)))
-                          for n, l in enumerate(lines, 1)
-                          for m in [re.match(r"(#{1,3})\s+Review\b", l)]
-                          if m), (None, 0))
+    #    Which heading is the review, what counts as empty, and what a reopen
+    #    leaves owing are read by scripts/_review.py, the closer's own reading:
+    #    two copies of it drifted three times (the scaffold placeholder in
+    #    2026-08-31; the start skill's <empty until …> line, a Findings
+    #    sub-heading read as the review, and a pre-reopen verdict in 2026-12-17).
+    #    Since the third round (2026-12-17) the section must STATE a verdict
+    #    or a recorded skip: a positive signal, read the same way by the
+    #    closer; pending words beside one never block.
+    rv_heads = rv.headings(lines)
     #    A terminal record with NO # Review heading at all passes this check
     #    today; the table now says so ("n/a: no # Review heading") rather than
     #    letting it read as verified.
-    cov["review-gate-vs-status"] = (gate_cov or (("ran", None) if rv_ln else
+    cov["review-gate-vs-status"] = (gate_cov or (("ran", None) if rv_heads else
                                     ("n/a", "no # Review heading")))
-    if sn and sv.is_gate_terminal(status):
-        if rv_ln:
-            body = []
-            for n in range(rv_ln, len(lines)):
-                # only a heading at the Review heading's own level or shallower
-                # ends the section — "## Verdict" under "# Review" is content
-                if re.match(rf"#{{1,{rv_lvl}}}\s+\S", lines[n]):
-                    break
-                body.append((n + 1, lines[n]))
-            # The scaffolder's own placeholder is inert boilerplate, not an
-            # assertion that review is pending — the deterministic closer
-            # filters it exactly this way. Counting it as a pending marker made
-            # the closer ACCEPT a close that the lint then flagged forever: the
-            # two consumers disagreeing about one record, which is the drift
-            # class the shared vocabulary exists to remove. Found by an
-            # end-to-end journey on the release artifact (2026-08-31).
-            SCAFFOLD = r"\(empty until"
-            content = [(n, l) for n, l in body
-                       if l.strip() and not re.search(SCAFFOLD, l, re.I)]
-            pending = next((n for n, l in content if re.search(
-                r"not yet (?:performed|reviewed|done)|do not close|"
-                r"review pending|pending review|\bTBD\b", l, re.I)), None)
-            if not content:
-                findings.append(("review-gate-vs-status", sn, status.strip()[:160],
-                                 rv_ln, "# Review is empty — a terminal record needs "
-                                        "a verdict or a recorded skip"))
-            elif pending:
-                findings.append(("review-gate-vs-status", sn, status.strip()[:160],
-                                 pending, lines[pending - 1].strip()[:160]))
+    #    The lint reads a terminal record leniently (batch 7): the closer
+    #    accepts explicit forms only, and 4 of the 440 terminal real records
+    #    state their verdict otherwise; any content that is not a placeholder,
+    #    pending-only or a heading passes here, so what the closer accepts the
+    #    lint accepts too.
+    if sn and sv.is_gate_terminal(status) and rv_heads:
+        state, at = rv.gate(lines, lenient=True)
+        if state == "empty":
+            findings.append(("review-gate-vs-status", sn, status.strip()[:160],
+                             at, "# Review states no verdict and no recorded skip — a "
+                                 "terminal record needs one"))
+        elif state == "reopened":
+            findings.append(("review-gate-vs-status", sn, status.strip()[:160],
+                             at, "no verdict or recorded skip below the (pre-reopen) "
+                                 "line — a reopened record needs a new one"))
+        elif state == "pending":
+            findings.append(("review-gate-vs-status", sn, status.strip()[:160],
+                             at, lines[at - 1].strip()[:160]))
 
     # -- placeholder: the scaffold's own # Plan / # Next step text left in
     #    place. Measured 2026-09-22: headless, the start skill created the
@@ -519,9 +525,9 @@ def lint_report(path: Path):
     return findings, cov, {"status_line": sn, "status": status}
 
 
-def lint(path: Path):
+def lint(path: Path, lines=None):
     """Findings only — the contract handoff.py and close-workflow.py import."""
-    return lint_report(path)[0]
+    return lint_report(path, lines)[0]
 
 
 def print_coverage(reports):
@@ -626,6 +632,122 @@ def nested_records(root: Path, home=None):
     return sorted(found)
 
 
+def year_records(wf: Path):
+    """The records in a perdure/workflows folder: its *.md and its <YYYY>/*.md.
+    A year folder that is a symlink is not read (`2026 -> .` counted every
+    record twice, and a link out of the project linted records outside it),
+    and a file reached twice is read once."""
+    out, seen = [], set()
+    years = [d for d in sorted(wf.glob("[0-9][0-9][0-9][0-9]"))
+             if d.is_dir() and not d.is_symlink()]
+    for p in sorted(wf.glob("*.md")) + [f for d in years for f in sorted(d.glob("*.md"))]:
+        if not p.is_file():
+            continue                     # a folder named *.md is no record
+        key = os.path.realpath(str(p))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def load_lessons_module():
+    """scripts/_lessons.py, loaded only in lesson mode: a record run never
+    depends on it."""
+    spec = importlib.util.spec_from_file_location(
+        "_lessons", Path(__file__).resolve().parent / "_lessons.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def is_lesson_path(p: Path) -> bool:
+    """A file inside, or the folder itself, of a perdure/lessons/ folder."""
+    parts = Path(os.path.abspath(str(p))).parts
+    if p.is_dir():
+        return len(parts) >= 2 and parts[-2:] == ("perdure", "lessons")
+    return len(parts) >= 3 and parts[-3:-1] == ("perdure", "lessons")
+
+
+def lessons_root_of(p: Path) -> Path:
+    """The project root of a lesson file or lessons folder: the parent of the
+    OUTERMOST perdure/lessons segment; else the git top; else the folder."""
+    parts = Path(os.path.abspath(str(p))).parts
+    for i in range(1, len(parts) - 1):
+        if parts[i] == "perdure" and parts[i + 1] == "lessons":
+            return Path(*parts[:i])
+    base = p if p.is_dir() else p.parent
+    return pa.git_top(base) or Path(os.path.abspath(str(base)))
+
+
+def lint_lessons_main(argv, strict):
+    """--lessons: lint lesson files, print a coverage table and a verdict.
+    Advisory like the record mode: exit 0, or 1 under --strict with issues."""
+    L = load_lessons_module()
+    targets = []                         # (lesson file, its project root)
+    for a in (argv or ["."]):
+        p = Path(a)
+        if p.is_dir():
+            if (p / L.LESSONS_REL).is_dir():
+                targets += [(f, p) for f in L.lesson_files(p)]
+            elif is_lesson_path(p):
+                root = lessons_root_of(p)
+                targets += [(f, root) for f in L.lesson_files(root)]
+            elif pa.has_git(p) or (p / "perdure").is_dir():
+                pass                     # a project root with no lessons yet: zero lessons
+            else:
+                root = lessons_root_of(p)
+                targets += [(f, root) for f in sorted(p.glob("*.md")) if f.name != "INDEX.md" and f.is_file()]
+        elif p.is_file():
+            targets.append((p, lessons_root_of(p)))
+        else:
+            print(f"cannot lint '{a}': no such file or directory", file=sys.stderr)
+            sys.exit(2)
+    rows = []                            # (path, issues, ran, state)
+    for t, root in targets:
+        try:
+            les = L.load(t)
+            issues = L.lint_lesson(les, root)
+            reason = L.withhold_reason(les, root)
+        except Exception as e:           # one bad file costs that file, never the run
+            rows.append((t, [("lesson-structure", 1, f"the file cannot be linted ({type(e).__name__})")],
+                         {"lesson-structure"}, "malformed"))
+            continue
+        ran = {"lesson-structure"} | (set(LESSON_CHECKS) if les.ok else set())
+        state = {"": "delivered", "malformed": "malformed", "too-large": "malformed",
+                 "status": "learned or retired", "flagged": "instruction-like"}.get(reason, "withheld")
+        rows.append((t, issues, ran, state))
+    for t, issues, _, _ in rows:
+        if issues:
+            # a lesson's file name and the text a finding quotes are printed
+            # escaped: a newline in either can never start a line of its own
+            print(f"\n{L.printable(str(t.parent), None)}/{L.safe_name(t.name)}")
+            for kind, line, msg in issues:
+                print(f"  [{kind}] line {line}")
+                print(f"    {L.printable(msg, 600)}")
+    n = len(rows)
+    width = max(len(k) for k in LESSON_CHECKS)
+    print(f"\n{'checks':<{width}}    ran/lessons")
+    for k in LESSON_CHECKS:
+        ran = sum(1 for _, _, r, _ in rows if k in r)
+        note = f"  unchecked {n - ran}: the file could not be read as a lesson" if ran < n else ""
+        print(f"  {k:<{width}}  {ran:>3}/{n:<3}{note}".rstrip())
+    phantom = sorted({i[0] for _, issues, _, _ in rows for i in issues} - set(LESSON_CHECKS), key=repr)
+    for k in phantom:
+        print(f"  (bug) {k}  emitted by the code but absent from LESSON_CHECKS")
+    from collections import Counter
+    states = Counter(s for _, _, _, s in rows)
+    if n:
+        print(f"\nlessons: {states['delivered']} delivered as hints, {states['withheld']} withheld "
+              f"as possibly out of date, {states['instruction-like']} withheld as instruction-like, "
+              f"{states['learned or retired']} learned or retired, "
+              f"{states['malformed']} malformed (never delivered)")
+    print("\nscope: the checks compare a lesson's fields with the format, the working tree and "
+          "the date. Whether the claim is true is not checked.")
+    total = sum(len(issues) for _, issues, _, _ in rows)
+    print(f"\n{'ROT: ' + str(total) + ' finding(s)' if total else 'no findings'} across {n} lesson(s)")
+    sys.exit(1 if (strict and total) else 0)
+
+
 def main():
     # This tool prints non-ASCII markers. stdout defaults to the LOCALE
     # encoding with errors='strict', so on a non-UTF-8 machine printing a
@@ -641,8 +763,11 @@ def main():
         doc = __doc__ or ""
         print(doc[doc.index("Usage:"):].rstrip() if "Usage:" in doc else "Usage: rot-lint.py [--strict] [targets...]")
         return 0
-    argv = [a for a in sys.argv[1:] if a != "--strict"]
+    argv = [a for a in sys.argv[1:] if a not in ("--strict", "--lessons")]
     strict = "--strict" in sys.argv
+    if "--lessons" in sys.argv[1:] or (argv and all(is_lesson_path(Path(a)) for a in argv)):
+        lint_lessons_main(argv, strict)
+        return 0
     targets = []
     roots = []                           # (target as given, Path) linted as project roots
     for a in (argv or ["."]):
@@ -653,29 +778,35 @@ def main():
                 # A project root. Only the records, even when there are none
                 # yet: an empty directory is zero records, not a cue to go
                 # looking elsewhere. The previous `glob(...) or glob(...)`
-                # treated the empty list as falsy and fell through.
-                targets += sorted(wf.glob("*.md"))
+                # treated the empty list as falsy and fell through. The
+                # <YYYY>/ folders the convention moves terminal records into
+                # are records too: before 4.5.0 they were skipped without a
+                # word, a false clean (docs review 2026-12-17).
+                targets += year_records(wf)
                 roots.append((a, p))
-            elif (p / ".git").exists() or (p / "perdure").is_dir():
+            elif pa.has_git(p) or (p / "perdure").is_dir():
                 roots.append((a, p))
                 # A project root with no workflows directory yet — every
                 # first run. Zero records. Before 3.9.1 this reached the
                 # branch below and reported README.md as a record whose
-                # status checks "could not run: no status line". `.exists()`
-                # not `.is_dir()`: in a git worktree `.git` is a FILE.
+                # status checks "could not run: no status line". has_git()
+                # also counts a worktree, where `.git` is a FILE.
                 # Root-level .md files are deliberately NOT read; say so, by
                 # count, so a zero-record result is never a silent one
                 # (review 2026-09-14: a git-rooted folder of loose records
                 # would otherwise print "no findings" about files never read).
-                skipped = sum(1 for _ in p.glob("*.md"))
+                skipped = sum(1 for f in p.glob("*.md") if f.is_file())
                 if skipped:
                     print(f"note: {skipped} .md file(s) at the root of {a} were not "
                           "read as records — a project root's records live in "
                           "perdure/workflows/", file=sys.stderr)
+            elif Path(os.path.abspath(str(p))).parts[-2:] == ("perdure", "workflows"):
+                # perdure/workflows/ itself: its records and its <YYYY>/ folders
+                targets += year_records(p)
             else:
-                # A directory OF records (perdure/workflows/ itself, or
-                # perdure/decisions/): lint every .md in it.
-                targets += sorted(p.glob("*.md"))
+                # A directory OF records (perdure/decisions/, or any folder of
+                # loose records): lint every .md in it.
+                targets += sorted(f for f in p.glob("*.md") if f.is_file())
         elif p.is_file():
             targets.append(p)
         else:
