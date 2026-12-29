@@ -271,10 +271,13 @@ The fifteen skills and Perdure's hooks: lessons after a file read, command or
 MCP call they name, and the record lint when the agent edits a record or a
 lesson. Grok gives a session-start hook no way to reach the agent, so the
 lessons index arrives with the agent's first file read, command or MCP call,
-not with an edit. After a compaction, lessons already given in that session
-do not arrive again. Seen live in Grok CLI 2.0.25, headless: the index and
-a file's lesson after a read, and the hand-close note after an edit that
-closed a record.
+not with an edit. After a compaction it arrives again the same way, and
+lessons already given can arrive again. With `auto-archive-before-compact`
+on (install writes it), the session is archived before each compaction, from
+the transcript Grok keeps in `~/.grok/agent-host/projects/`.
+Seen live in Grok CLI 2.0.25, headless: the index and a file's lesson after a
+read, the hand-close note after an edit that closed a record, and the
+PreCompact and PostCompact hooks of a `/compact`.
 Grok also reads `~/.claude/CLAUDE.md`,
 so the records directive `/perdure:install` writes there applies; without it,
 copy [templates/AGENTS.md](templates/AGENTS.md) into the project's `AGENTS.md`.
@@ -411,7 +414,7 @@ agent can read, with its scripts beside it.
 | Skill | What it does | Use when |
 |---|---|---|
 | [handoff](skills/handoff/SKILL.md) | The one-page orientation, generated from the records; `--check` confirms it is current | Handing the project to someone else, or to yourself next month |
-| [archive](skills/archive/SKILL.md) | A Claude Code session, or a Cursor chat, as portable markdown, local by default | A session worth keeping as text, before compaction or at day's end |
+| [archive](skills/archive/SKILL.md) | A Claude Code session, a Cursor chat or a Grok CLI session, as portable markdown, local by default | A session worth keeping as text, before compaction or at day's end |
 
 ### Measure it
 
@@ -516,7 +519,7 @@ is in [docs/THREE-LAYERS.md](docs/THREE-LAYERS.md).
 | **The review gate** | `/perdure:verdict` appends an independent verdict. Closing needs a verdict or a recorded skip in `# Review`. |
 | **The HANDOFF page** | `perdure/HANDOFF.md`, built from the records: what is in force, what is open, each claim with its source. Created at the first close, kept current by the close gate; `/perdure:handoff --check` confirms it. |
 | **Coverage** | `/perdure:raw` indexes the sessions that ran; `/perdure:coverage` shows how many produced a record. |
-| **Archives** | `/perdure:archive` exports Claude Code sessions and Cursor chats to markdown under `perdure/archives/`, local by default. |
+| **Archives** | `/perdure:archive` exports Claude Code sessions, Cursor chats and Grok CLI sessions to markdown under `perdure/archives/`, local by default. |
 | **Decisions** | `/perdure:decide`, `/perdure:decisions`. |
 | **Lessons** | `perdure/lessons/`: short lessons the working agent writes at close after a correction, a check that failed then passed, a repeated mistake or an overturned belief, checked by `scripts/new-lesson.py` and kept with `/perdure:lessons` (list, add, retire, renew, check). Shown as unverified hints that never stop a tool call: in Claude Code, Antigravity, Cursor and Grok CLI an index at session start (in Grok CLI with the first read, command or MCP call) and the full lesson after a matching file read or command (in Claude Code and Grok CLI, an MCP tool call too); in Codex the index only. Committed with the work; a correction quotes what the person said. Off: `"lessons": false` under `preferences` in `~/.claude/perdure-preferences.json`; this stops capture and the hooks, and the records directive still points agents at `perdure/lessons/` until you remove that line or the folder. Details: [the convention](docs/RECORDS-CONVENTION.md#lessons). |
 

@@ -31,7 +31,11 @@ Definitions:
                 nearest folder at or above it holding perdure/, never crossing
                 a folder that holds .git; else the folder holding .git (the
                 repo top); else the working folder itself — and None for the
-                home folder when it holds no perdure/
+                home folder when it holds no perdure/. Never above the home
+                folder; outside it, never into a folder another user owns
+                or every user can write; None when archive_dir_refusal
+                refuses it: Perdure archives only into folders you own, root
+                included (4.5.1)
   project root  (of a folder) the nearest folder at or above it holding
                 perdure/, looking no further than the first folder that holds
                 .git or the home folder; None when there is none (4.3.0:
@@ -40,12 +44,15 @@ Definitions:
 When the project root IS the git top (the usual case) every consumer gets the
 same answers it got before this module existed.
 
-Known gap, until one folder-finder serves every consumer: archive_root's walk,
-unlike project_root's, does not stop at the home folder. Both reach a
-~/perdure folder from a folder under home that holds no perdure/ and no .git
-of its own: a session in ~/Documents/budget that has no record there yet
-archives into ~/perdure, while the start skill opens its record in
-~/Documents/budget/perdure/.
+Known gap, until one folder-finder serves every consumer: archive_root and
+project_root both stop at the home folder since 4.5.1 (before it, archive_root
+walked on above home, into /Users or /home), and both reach a ~/perdure
+folder from a folder under home that holds no perdure/ and no .git of its
+own: a session in ~/Documents/budget that has no record there yet archives
+into ~/perdure, while the start skill opens its record in
+~/Documents/budget/perdure/. Outside the home folder they still differ:
+archive_root stops below a folder another user owns or every user can
+write; project_root has no ownership test.
 """
 from __future__ import annotations
 
@@ -507,6 +514,283 @@ def cursor_chat_name(cid) -> str | None:
     return n if n not in (".", "..") else None
 
 
+def _stat(path, link=False):
+    """os.stat (os.lstat with link) of path, or None when it cannot be read."""
+    try:
+        return (os.lstat if link else os.stat)(str(path))
+    except (OSError, ValueError):
+        return None
+
+
+DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def anchored_writes() -> bool:
+    """True where a write can follow folder descriptors: O_DIRECTORY,
+    O_NOFOLLOW, user ids and dir_fd for the calls used. Not on Windows, which
+    keeps writing by path."""
+    return (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and hasattr(os, "getuid")
+            and all(f in os.supports_dir_fd for f in (os.open, os.mkdir, os.link, os.rename, os.unlink, os.stat)))
+
+
+def open_subfolder(dfd: int, name: str, create: bool = False, mode: int = 0o777) -> int:
+    """A descriptor on the folder `name` inside the folder dfd, opened without
+    following a link (O_DIRECTORY | O_NOFOLLOW): a link there fails the open.
+    create=True makes it first when it is missing (mode less the umask; an
+    existing folder's mode is never changed).
+    Raises OSError; the caller closes the descriptor. The one primitive the
+    lessons' writes (_lessons.open_lessons_dir) and the archives' use."""
+    try:
+        return os.open(name, DIR_OPEN, dir_fd=dfd)
+    except FileNotFoundError:
+        if not create:
+            raise
+    try:
+        os.mkdir(name, mode, dir_fd=dfd)
+    except FileExistsError:
+        pass
+    return os.open(name, DIR_OPEN, dir_fd=dfd)
+
+
+class ArchiveFolderError(Exception):
+    """A folder of the archive path refused once opened: its message says why."""
+
+
+def own_folder(fd: int, shown) -> None:
+    """Refuse the opened folder fd unless it is this user's and not writable
+    by every user, the archive rule read from the descriptor itself."""
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid():
+        raise ArchiveFolderError(f"{shown} belongs to another user; Perdure archives only into folders you own")
+    if st.st_mode & 0o002:
+        raise ArchiveFolderError(f"{shown} is writable by every user; not archiving there")
+
+
+def open_archive_folders(real: str, ident, create: bool = True):
+    """(perdure/ descriptor, perdure/archives/ descriptor) for an archive in
+    the project folder `real`, the real path the check resolved once, with
+    ident, its (st_dev, st_ino) then: opened as given, never resolved again,
+    and refused unless the folder opened is that one (a security review of
+    67721eb: a second resolution could open another folder put there after
+    the check). Then perdure/ and archives/ one at a time with open_subfolder
+    (made when missing), each checked once open by own_folder. A write
+    relative to them lands in those folders even if a path is swapped for a
+    link after the checks: the swap fails an open or a check, or no longer
+    matters (Codex's pre-release review of 7688847). Raises
+    ArchiveFolderError or OSError; the caller closes both."""
+    rfd = os.open(real, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    pfd = afd = None
+    try:
+        st = os.fstat(rfd)
+        if ident is None or (st.st_dev, st.st_ino) != tuple(ident):
+            raise ArchiveFolderError(f"{real} changed between the check and the write; not archiving there")
+        own_folder(rfd, real)
+        pfd = open_subfolder(rfd, "perdure", create, 0o755)     # never group- or world-writable when made here,
+        own_folder(pfd, os.path.join(real, "perdure"))
+        afd = open_subfolder(pfd, "archives", create, 0o755)    # whatever the umask (a fourth security review)
+        own_folder(afd, os.path.join(real, "perdure", "archives"))
+        return pfd, afd
+    except BaseException:
+        for fd in (pfd, afd):
+            if fd is not None:
+                os.close(fd)
+        raise
+    finally:
+        os.close(rfd)
+
+
+def archive_dir_refusal(root):
+    """archive_dir_check's refusal alone: (kind, why), or None."""
+    return archive_dir_check(root)[1]
+
+
+def archive_dir_check(root):
+    """(kind, why) when an archive may not go into root/perdure/archives/, or
+    None. Where the platform has user ids (not Windows, where nothing
+    changes), for every user, root included:
+      - root, perdure/ and perdure/archives/ must not be writable by every
+        user (/tmp: another user could plant or replace a perdure/ there,
+        read what lands in it, or put a link at an archive's name); kind
+        "world-writable";
+      - root, perdure/ and perdure/archives/ must be this user's, whether
+        perdure/ exists yet or not: Perdure archives only into folders you
+        own, so a session in another user's folder never leaves its
+        transcripts where that user controls them, and the owner of the
+        folder holding perdure/ cannot rename or replace it with a link
+        between this check and the write; kind "owner".
+      - no folder above root may let another user rename what it holds, or
+        that user could swap root for a link (Codex's pre-release review of
+        7688847, reproduced): each must be owned by root or by this user
+        (kind "owner"), and not writable by every user unless it has the
+        sticky bit, as /tmp has (kind "world-writable"). Checked on every
+        step of resolving root (resolve_checked): every folder passed and
+        every link met, whatever the number of hops or the ".." in the way
+        (Gemini's reviews of 9b4d9ce and ae410bb, reproduced); and the path
+        it resolves to must be root's real path (kind "changed").
+    Group write is trusted (decided 2026-12-28): with user-private groups and
+    umask 002 a user's own folders are group-writable and the group holds only
+    that user. Perdure trusts you, root, and any group you gave write access;
+    it refuses folders another user owns and folders every user can write.
+    A uid says nothing about a container: root over host-owned files is
+    refused like any other user in another user's folder (4.5.1).
+    These are the checks by path, which name the reason. export-session.py
+    then writes through folder descriptors (open_archive_folders), so a swap
+    after these checks cannot move the archive.
+    Returns (real path, None) when root passes: the real path the resolver
+    verified, so a caller never resolves root a second time; (None, (kind,
+    why)) on a refusal; (None, None) when root does not exist, or the
+    platform has no user ids (Windows, unchecked)."""
+    getuid = getattr(os, "getuid", None)
+    if getuid is None:
+        return None, None
+    me, root = getuid(), Path(root)
+    real, bad = resolve_checked(root, me)    # every component, every link and every folder on the way
+    rst = _stat(root)
+    if rst is None:
+        return None, bad                     # no folder there: refused only when the way there is
+    if rst.st_mode & 0o002:
+        return None, ("world-writable", f"{root} is writable by every user; not archiving there")
+    if rst.st_uid != me:
+        return None, ("owner", f"{root} belongs to another user; Perdure archives only into folders you own")
+    pd = root / "perdure"
+    for p in (pd, pd / "archives"):
+        pst = _stat(p, link=True)          # a link's own owner; the exporter refuses links
+        if pst is None:
+            break                          # not made yet: it will be this user's
+        if pst.st_uid != me:
+            return None, ("owner", f"{p} belongs to another user; Perdure archives only into folders you own")
+        st = _stat(p)
+        if st is not None and st.st_mode & 0o002:
+            return None, ("world-writable", f"{p} is writable by every user; not archiving there")
+    if bad:
+        return None, bad
+    if real is None or real != os.path.realpath(str(root)):
+        return None, ("changed", f"{root} did not resolve to one folder; not archiving there")
+    return real, None
+
+
+MAX_LINKS = 40     # links followed on the way to a folder, as the kernel's own limit; past it, refused
+
+
+def resolve_checked(path, me=None):
+    """(real path, None) for `path`, resolved one component at a time as
+    realpath resolves it, each step checked (Gemini's confirmation of
+    ae410bb: a link of two hops, and a link before "..", escaped checks made
+    on the path as given and on its real path only):
+      - every folder passed, "/" and the last one included, must be owned by
+        root or this user, and not writable by every user unless it has the
+        sticky bit; kinds "owner" and "world-writable";
+      - every link met must be owned by root or this user (kind "owner"); its
+        target is resolved the same way, from "/" or from the folder holding
+        it; past MAX_LINKS links, kind "links" (a loop included);
+      - ".." goes to the parent of the folder resolved so far, never of the
+        path as written.
+    A relative path starts from the working folder, resolved the same way.
+    (None, (kind, why)) on a refusal; (None, None) when a component does not
+    exist or is not a folder. The one resolver behind archive_dir_refusal,
+    and so archive_root_why and export-session.py's --project-dir."""
+    import stat as _st
+    if me is None:
+        me = os.getuid()
+    text = os.fspath(path)
+    if os.path.isabs(text):
+        cur = os.sep
+    else:
+        cur, bad = resolve_checked(os.getcwd(), me)
+        if cur is None:
+            return None, bad
+
+    def folder_bad(f):
+        st = _stat(f)
+        if st is None:
+            return "unreadable", f"{f} cannot be checked, on the way to {path}; not archiving there"
+        if st.st_uid not in (0, me):
+            return "owner", (f"{f}, above {path}, belongs to another user, who could swap the project folder; "
+                             "not archiving there")
+        if not st.st_mode & 0o1000 and st.st_mode & 0o002:
+            return "world-writable", (f"{f}, above {path}, is writable by every user without the sticky bit, so "
+                                      "another user could swap the project folder; not archiving there")
+        return None
+
+    if os.path.isabs(text):
+        bad = folder_bad(cur)
+        if bad:
+            return None, bad
+    todo = [x for x in text.split(os.sep) if x not in ("", ".")][::-1]   # a stack: the next part last
+    hops = 0
+    while todo:
+        name = todo.pop()
+        if name == "..":
+            cur = os.path.dirname(cur) or os.sep            # cur is resolved: its parent was passed and checked
+            continue
+        nxt = os.path.join(cur, name)
+        try:
+            lst = os.lstat(nxt)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, None
+        except (OSError, ValueError):
+            return None, ("unreadable", f"{nxt} cannot be checked, on the way to {path}; not archiving there")
+        if _st.S_ISLNK(lst.st_mode):
+            if lst.st_uid not in (0, me):
+                return None, ("owner", f"{nxt} is a link another user owns, on the way to {path}; not archiving there")
+            hops += 1
+            if hops > MAX_LINKS:
+                return None, ("links", f"more than {MAX_LINKS} links on the way to {path}; not archiving there")
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                return None, ("unreadable", f"{nxt} cannot be read, on the way to {path}; not archiving there")
+            if os.path.isabs(target):
+                cur = os.sep
+            todo.extend([x for x in target.split(os.sep) if x not in ("", ".")][::-1])
+            continue
+        cur = nxt
+        if _st.S_ISDIR(lst.st_mode):
+            bad = folder_bad(cur)
+            if bad:
+                return None, bad
+    return cur, None
+
+def archive_root_why(cwd, home=None):
+    """(root, "", "") for where an archive of a session working in `cwd`
+    belongs, or (None, kind, why) to skip it, kind "home", "owner" or
+    "world-writable". archive_root says the rule."""
+    start = Path(os.path.abspath(str(cwd)))
+    home = Path(home) if home is not None else Path.home()
+    home_id = _folder_id(os.path.realpath(str(home)))
+    chain = [start, *start.parents]          # lexical, as the walk always was
+    at_home = next((i for i, p in enumerate(chain)
+                    if (home_id is not None and _folder_id(str(p)) == home_id) or _same_folder(p, home)), None)
+    walk = chain[:at_home + 1] if at_home is not None else chain     # never above the home folder
+    getuid = getattr(os, "getuid", None)
+    if at_home is None and getuid is not None:
+        # outside the home folder: climb only into a folder this user owns and
+        # that not every user can write
+        me, n = getuid(), 1
+        while n < len(chain):
+            st = _stat(chain[n])
+            if st is None or st.st_uid != me or st.st_mode & 0o002:
+                break
+            n += 1
+        walk = chain[:n]
+    found = None
+    for cur in walk:
+        try:
+            if (cur / "perdure").is_dir() or has_git(cur):
+                found = cur
+                break
+        except OSError:
+            pass
+    root = found or start
+    if at_home is not None and root == chain[at_home] and not (root / "perdure").is_dir():
+        return None, "home", (f"the project root for {cwd} would be the home folder, which holds no "
+                              "perdure/; not archiving there")
+    bad = archive_dir_refusal(root)
+    if bad:
+        return (None, *bad)
+    return root, "", ""
+
+
 def archive_root(cwd, home=None) -> Path | None:
     """Where an archive for a session working in `cwd` belongs, or None to skip.
 
@@ -516,26 +800,21 @@ def archive_root(cwd, home=None) -> Path | None:
     subfolder therefore archives into the project root, and no stray perdure/
     appears in the subfolder. The home folder is never made a project: when
     the answer would be home and home holds no perdure/, None.
+
+    Since 4.5.1 (an outside audit found a session in /tmp/x archiving into
+    /tmp/perdure, which on a shared machine another user can own or plant):
+      - the walk never goes above the home folder;
+      - outside the home folder it climbs only into folders this user owns
+        and that not every user can write: /tmp and a folder another user
+        owns stop it, and git is not asked;
+      - None when archive_dir_refusal refuses the root, for every user, root
+        included: a root, perdure/ or perdure/archives/ that another user
+        owns or every user can write, so no archive goes into, and no
+        perdure/ is made in, a folder that is not this user's (Windows
+        unchanged). export-session.py refuses those too, and links
+        (check_archive_dir).
+    Under the home folder every folder up to home is looked at, so a folder
+    with no perdure/ or .git of its own archives into the nearest parent
+    holding perdure/: the project project_root finds its records in.
     """
-    start = Path(os.path.abspath(str(cwd)))
-    found = None
-    cur = start
-    while True:
-        try:
-            if (cur / "perdure").is_dir() or has_git(cur):
-                found = cur
-                break
-        except OSError:
-            pass
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    root = found or start
-    home = Path(home) if home is not None else Path.home()
-    try:
-        is_home = os.path.realpath(str(root)) == os.path.realpath(str(home))
-    except OSError:
-        is_home = str(root) == str(home)
-    if is_home and not (root / "perdure").is_dir():
-        return None
-    return root
+    return archive_root_why(cwd, home)[0]

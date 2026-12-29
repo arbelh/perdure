@@ -83,8 +83,15 @@ at most: a second SessionStart queues none while one waits), and
 the next post-tool-use takes it out under the session's lock and prints it
 before that call's lessons (grok_finish), which leave room for it
 (grok_queued_units) under Grok's 10,000-character clip. Compaction runs no
-SessionStart in Grok, so the delivered set is not reset there. Log rows add
-`host` (`grok`).
+SessionStart in Grok, only PreCompact and PostCompact (its docs; a live probe
+on 2.0.25, 2026-12-28), so hooks/hooks.json's PreCompact entry also runs this
+script with `pre-compact`: under Grok it is a SessionStart with source
+`compact` (4.5.1): the session's delivered set reset under the session's
+lock (reset_locked) and the index queued, one at most, for the next read,
+command or MCP call. Under every other host that
+mode does nothing at all, since Claude Code compacts through SessionStart
+`compact`, and Codex, Cursor and Antigravity get theirs elsewhere. Log rows
+add `host` (`grok`).
 
 Cursor (the agent in Cursor and in the Grok Build desktop app) is known by a
 string cursor_version in the payload, checked before every other host guard.
@@ -892,6 +899,44 @@ def reset(event: dict) -> None:
         os.close(dfd)
 
 
+RESET_BY_S = 1.0     # reset_locked's wait ends this long after the process started: the 1.5 s budget keeps the rest
+
+
+def reset_locked(event: dict) -> None:
+    """reset() for Grok's compaction (4.5.1), under the session's lock: the
+    delivered set written empty and every other mark kept (keep_others), so
+    a call that read the old set and is still writing it holds the lock
+    until it is done, and this reset comes after it instead of being
+    overwritten by it (the review of 89a8608: an unlink without the lock lost
+    the reset to such a call). The lock is taken even before the session's
+    first state file exists, which a first call may be writing at that
+    moment (Gemini's review of 9b4d9ce), and waited for only until RESET_BY_S
+    after the process started, so the session's budget is left for the index.
+    No lock in time: nothing written, as for the other writers. Still no
+    state file once the lock is held: nothing to reset."""
+    key = state_key(event)
+    if not key:
+        return
+    dfd, _ = open_state_dir(create=True)
+    if dfd is None:
+        return
+    lock = None
+    try:
+        lock = hold_lock_within(dfd, key, max(0.05, min(LOCK_WAIT_S, RESET_BY_S - (time.monotonic() - T0))))
+        if lock is None:
+            return
+        name = f"{key}.json"
+        try:
+            os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            return
+        write_state(dfd, name, set(), extra=keep_others(read_doc(dfd, name)))
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(dfd)
+
+
 # ---------------------------------------------------------------- the two modes
 
 def emit(event_name: str, text: str) -> None:
@@ -1363,9 +1408,13 @@ def main() -> int:
         mode = sys.argv[1] if len(sys.argv) > 1 else ""
         if cur:
             mode = event.get("_mode", "")         # the event names the mode, whichever file registered the command
-        elif mode not in ("session-start", "post-tool-use", "pre-invocation"):
+        elif mode not in ("session-start", "post-tool-use", "pre-invocation", "pre-compact"):
             mode = {"SessionStart": "session-start", "PostToolUse": "post-tool-use",
                     "PreInvocation": "pre-invocation"}.get(event.get("hook_event_name"), "")
+        if mode == "pre-compact":                 # hooks.json's PreCompact entry: Grok's compaction only
+            if not grok:
+                return 0                 # Claude Code compacts through SessionStart compact; the rest get nothing here
+            mode, event["source"] = "session-start", "compact"
         if not mode:
             return 0
         if mode == "pre-invocation":              # before every model call: no module, no budget, no log
@@ -1391,7 +1440,7 @@ def main() -> int:
             return 0
         where = "reset"
         if mode == "session-start" and event.get("source") in ("compact", "clear"):
-            reset(event)
+            (reset_locked if grok else reset)(event)      # Grok's compaction: under the session's lock
         if not has:
             return 0
         where = "load"

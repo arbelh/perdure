@@ -1,6 +1,6 @@
 ---
 name: archive
-description: Export Claude Code session JSONLs (and Cursor chats, by id) to portable,
+description: Export Claude Code session JSONLs (and Cursor chats and Grok CLI sessions, by id) to portable,
   human-readable markdown archives. Preserves raw dialogue, summarizes tool calls, strips operational noise.
   Archive the current session, a specific session id, or pass "all" to sweep every
   un-archived session in the project. Use at the end of a significant session,
@@ -13,7 +13,8 @@ argument-hint: "[session-id | current | all]"
 
 Exports Claude Code's session transcripts from `~/.claude/projects/`, and
 Cursor's chats (the editor's and its agent CLI's, also in Grok Build) from
-`~/.cursor/projects/` by conversation id; Cursor's transcripts keep no tool
+`~/.cursor/projects/` by conversation id, and Grok CLI's sessions from
+`~/.grok/agent-host/projects/` by session id; those transcripts keep no tool
 results, and a chat from another workspace than the project is archived with
 a warning. Under Codex or another agent there are none to read.
 
@@ -47,22 +48,29 @@ python3 -c "import json,pathlib;d=json.loads((pathlib.Path.home()/'.claude/plugi
 
 That prints the plugin's folder: then `SCRIPT_PATH=<that path>/scripts/export-session.py`.
 
-If the script is not found, or neither `~/.claude/projects/` nor
-`~/.cursor/projects/` exists (an agent other than Claude Code or Cursor), say
-that this skill reads Claude Code and Cursor transcripts and this host has
-none, and stop.
+If the script is not found, or none of `~/.claude/projects/`,
+`~/.cursor/projects/` and `~/.grok/agent-host/projects/` exists (an agent other
+than Claude Code, Cursor or Grok CLI), say that this skill reads Claude Code,
+Cursor and Grok CLI transcripts and this host has none, and stop.
 
 The project root is the nearest folder at or above `$PWD` holding `perdure/`
 or `.git`, else `$PWD` (`archive_root` in `scripts/_paths.py`, the pre-compact
-hook's rule). When that is the home folder and it holds no `perdure/`, do not
-archive: say so, as the hook does. The commands below pass the root as
+hook's rule). The search never goes above the home folder; outside it, it
+stops below a folder another user owns or every user can write (such as
+`/tmp`). When the root is the home folder and it holds no `perdure/`, do not
+archive: say so, as the hook does. Perdure archives only into folders you
+own, root included: the exporter refuses a project folder, `perdure/` or
+`perdure/archives/` that another user owns or every user can write, and a
+project under a folder where another user could rename it; say which, as
+its message does. The commands below pass the root as
 `--project-dir`, so a session in a subfolder archives where the hook does.
 
 ### 2a. Single session (default)
 
 Determine the session id:
 - `$1` is a UUID (36 chars with dashes) → use it: a Claude Code session id,
-  or a Cursor conversation id (looked up after Claude Code's store).
+  a Cursor conversation id, or a Grok CLI session id (looked up after Claude
+  Code's store, in that order).
 - Empty or `current` → the calling session's id when it is known. Otherwise the
   most recently modified JSONL in `~/.claude/projects/<cwd-slug>/` (cwd-slug =
   `$PWD` with every character other than a letter or a digit replaced by `-`,

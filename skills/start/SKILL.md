@@ -59,8 +59,9 @@ policy) is `docs/RECORDS-CONVENTION.md` in this plugin, also at
 `references/RECORDS-CONVENTION.md` beside this SKILL.md in a skills-CLI install — defer to it. Concretely:
 
 Create it at the project root: the nearest folder at or above this one that
-holds `perdure/` or `.git`, so the search never goes above the repository top;
-when none does, this folder. That is `archive_root` in `scripts/_paths.py`, and
+holds `perdure/` or `.git`, so the search never goes above the repository top
+or the home folder, nor, outside the home folder, into a folder another user
+owns or every user can write (such as `/tmp`); when none does, this folder. That is `archive_root` in `scripts/_paths.py`, and
 from there `project_root`, which `new-lesson.py`, `next-adr-id.py` and the
 lessons hooks use, finds the record too.
 

@@ -17,7 +17,12 @@ Design:
   perdure/, never crossing a folder that holds .git; else the repo top; else cwd
   itself. A session working in a subfolder therefore leaves no stray perdure/
   there. When that root would be the home folder and home holds no perdure/,
-  nothing is archived and a log line says so. The rule, and the transcript-
+  nothing is archived and a log line says so. Since 4.5.1 the walk never goes
+  above the home folder; outside it, it climbs only into folders this user
+  owns and that not every user can write; and a project folder, perdure/ or
+  perdure/archives/ every user can write, or another user owns (root
+  included), is refused, with a log line naming why. The
+  rule, and the transcript-
   folder slug the fallback uses, live in scripts/_paths.py, shared with
   export-session.py and raw-index.py (the hook's own copy of the slug had
   replaced "/" only, so the fallback missed every path holding "_" or ".").
@@ -52,6 +57,15 @@ hook's own plugin root, never CLAUDE_PLUGIN_ROOT. The export gets
 CURSOR_EXPORT_S, so a run stays under the 60 s cursor/hooks.json gives it;
 the archive is written through a temporary file and a rename, so a run
 stopped mid-write never leaves half of one.
+
+Grok CLI, 4.5.1: its PreCompact payload (GROK_PLUGIN_ROOT set and its own
+hookEventName `pre_compact`, lessons-delivery.py's is_grok) is archived under
+the same preference. Grok 2.0.25 keeps a session in Cursor's format at
+$GROK_HOME/agent-host/projects/<cursor_slug(folder)>/agent-transcripts/<id>/
+<id>.jsonl (GROK_HOME defaulting to ~/.grok), the transcript_path the payload
+carries (a live probe, 2026-12-28); grok_match takes it only there, by
+cursor_match's rules, for the event's cwd or workspaceRoot. The export, the
+lock, the mark and the timeout are the Cursor branch's (export_locked).
 """
 
 from __future__ import annotations
@@ -115,6 +129,31 @@ def load_paths(own: bool = False):
             spec.loader.exec_module(mod)
             return mod
     return None
+
+
+def archive_root_why(pa, cwd: Path, what: str):
+    """(root, "") for the session's archive, or (None, the log line): _paths.py's
+    archive_root_why, which never walks above the home folder, outside it
+    climbs only into folders this user owns and that not every user can
+    write, and refuses a folder, perdure/ or perdure/archives/ every user can
+    write or another user owns, root included (4.5.1). The line
+    names the reason and advice that fits it; `what` is "session" or "chat".
+    A CLAUDE_PLUGIN_ROOT naming an older build whose _paths lacks it gets that
+    build's archive_root and its one reason."""
+    fn = getattr(pa, "archive_root_why", None)
+    if fn is not None:
+        root, kind, why = fn(cwd)
+    else:
+        root, kind, why = pa.archive_root(cwd), "home", (
+            f"the project root for {cwd} would be the home folder, which holds no perdure/; not archiving there")
+    if root is not None:
+        return root, ""
+    advice = {
+        "home": f"open the {what} in a project folder",
+        "world-writable": f"every user can write to that folder, so another could plant or read the archive; "
+                          f"open the {what} in a folder of your own",
+    }.get(kind)
+    return None, (f"{why} ({advice})" if advice else why)
 
 
 def project_slug(cwd: Path) -> str:
@@ -229,6 +268,55 @@ def load_delivery():
     return mod
 
 
+def project_args(root) -> list | None:
+    """export-session.py's arguments for the archive root, resolved once here,
+    after archive_root_why checked its path as given: --project-dir the real
+    path, --project-id its st_dev:st_ino, --alias the path as given (to tell
+    whether a Cursor or Grok chat belongs to it). The exporter opens exactly
+    that path and refuses another folder there, so a link swapped between
+    this process and that one cannot move the archive (Gemini's review of
+    9b4d9ce). The real path is _paths.archive_dir_check's, the one its
+    resolver verified; None when that refuses, finds nothing, or the folder
+    cannot be read."""
+    check = getattr(load_paths(own=True), "archive_dir_check", None)
+    try:
+        real, bad = check(root) if check is not None else (os.path.realpath(str(root)), None)
+        if bad or real is None:
+            return None                      # refused or unresolved now: never archived by a path not checked
+        st = os.stat(real)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return ["--project-dir", real, "--project-id", f"{st.st_dev}:{st.st_ino}", "--alias", str(root)]
+
+
+def plain_file_in(store: Path, parts) -> str | None:
+    """The real path of store/<parts...> when it is a readable regular file
+    with no link anywhere from the store down to it (an lstat of the store and
+    of each part) and its real path is exactly that path under the store's
+    real path; else None. Cursor's and Grok CLI's stores alike. The walk
+    starts at the store: a link above it, such as ~/.grok or ~/.cursor being
+    a link, is the user's own home layout and is accepted (Codex's
+    pre-release review noted it; kept). An empty part is refused: Cursor's
+    folder name for "/" is empty, and the store's own agent-transcripts/
+    must not stand in for a workspace's (Gemini's review of 9b4d9ce)."""
+    import stat
+    if not all(parts):
+        return None
+    try:
+        cur = store
+        for part in (None,) + tuple(parts):           # the store itself, then each part below it
+            cur = cur / part if part else cur
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or (part == parts[-1] and not stat.S_ISREG(st.st_mode)):
+                return None
+        real = os.path.realpath(cur)
+        if real == os.path.join(os.path.realpath(store), *parts) and os.access(real, os.R_OK):
+            return real
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def cursor_match(event: dict, pa):
     """(workspace root, transcript) for the compacting chat, or (None, why).
     The transcript is taken only where Cursor files this chat for one of the
@@ -249,25 +337,12 @@ def cursor_match(event: dict, pa):
              and os.path.isdir(r)] if isinstance(wr, list) else []
     if not roots:
         return None, "the event names no workspace folder; not archiving"
-    import stat
-    store = os.path.realpath(CURSOR_PROJECTS)
     found = {}
     for r in roots:
         for form in dict.fromkeys((r, os.path.realpath(r))):
-            parts = (pa.cursor_slug(form), "agent-transcripts", name, f"{name}.jsonl")
-            try:
-                cur, plain = CURSOR_PROJECTS, True
-                for part in (None,) + parts:          # the store itself, then each part below it
-                    cur = cur / part if part else cur
-                    st = os.lstat(cur)
-                    if stat.S_ISLNK(st.st_mode) or (part == parts[-1] and not stat.S_ISREG(st.st_mode)):
-                        plain = False
-                        break
-                real = os.path.realpath(cur)
-                if plain and real == os.path.join(store, *parts) and os.access(real, os.R_OK):
-                    found.setdefault(real, set()).add(r)
-            except (OSError, ValueError):
-                continue
+            real = plain_file_in(CURSOR_PROJECTS, (pa.cursor_slug(form), "agent-transcripts", name, f"{name}.jsonl"))
+            if real:
+                found.setdefault(real, set()).add(r)
     if not found:
         return None, ("no local transcript for this chat in its workspace's Cursor folder (a Project chat "
                       "on a Grok Build worker keeps its own); nothing to archive")
@@ -288,7 +363,6 @@ def cursor_match(event: dict, pa):
 def cursor_archive(event: dict, LD) -> int:
     """Archive a Cursor chat before it compacts (see the docstring). Always 0
     and never a reply: what happened goes to stderr."""
-    import hashlib
     pa = load_paths(own=True)
     if pa is None:
         log("could not locate scripts/_paths.py; skipping")
@@ -298,17 +372,24 @@ def cursor_archive(event: dict, LD) -> int:
         log(why)
         return 0
     ws, tx = match
-    cwd = Path(os.path.normpath(ws))
-    root = pa.archive_root(cwd)
-    if root is None:
-        log(f"the project root for {cwd} would be the home folder, which holds no "
-            "perdure/; not archiving there (open the chat in a project folder)")
-        return 0
     sid = pa.cursor_chat_name(event.get("conversation_id"))      # no path separator: it names the archive
+    return export_locked(LD, pa, LD.state_key(LD.from_cursor(event)), ws, tx, sid, "chat")
+
+
+def export_locked(LD, pa, key: str, ws, tx: Path, sid, what: str) -> int:
+    """Archive transcript tx of the compacting chat or session (what) into
+    ws's archive root, once per state of the transcript: under the archive
+    lock of its state key, with the mark of the transcript's path, size and
+    mtime it was last archived at. Cursor's and Grok CLI's alike. Always 0."""
+    import hashlib
+    cwd = Path(os.path.normpath(ws))
+    root, why = archive_root_why(pa, cwd, what)
+    if root is None:
+        log(why)
+        return 0
     script = locate_export_script(own=True)
-    key = LD.state_key(LD.from_cursor(event))
     if script is None or not key:
-        log("could not locate scripts/export-session.py, or the event names no chat; skipping")
+        log(f"could not locate scripts/export-session.py, or the event names no {what}; skipping")
         return 0
     dfd, why = LD.open_state_dir(create=True)
     if dfd is None:
@@ -318,16 +399,20 @@ def cursor_archive(event: dict, LD) -> int:
     try:
         lock = LD.hold_lock_within(dfd, f"{key}.archive", ARCHIVE_WAIT_S)
         if lock is None:
-            log("another run is archiving this chat; skipping")
+            log(f"another run is archiving this {what}; skipping")
             return 0
         st = tx.stat()
         mark = [hashlib.sha256(str(tx).encode("utf-8", "replace")).hexdigest(), st.st_size, st.st_mtime_ns]
         name = f"{key}.archive.json"       # the mark: read and written under the archive lock only
         if LD.read_doc(dfd, name).get("archived") == mark:
-            log("this chat's transcript is archived as it stands; nothing to do")
+            log(f"this {what}'s transcript is archived as it stands; nothing to do")
+            return 0
+        where = project_args(root)
+        if where is None:
+            log(f"{root} cannot be read; not archiving there")
             return 0
         cmd = [sys.executable, str(script), f"--session-id={sid}", "--transcript", str(tx),   # an id may start with "-"
-               "--project-dir", str(root), "--format", "medium"]
+               *where, "--format", "medium"]
         try:
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=CURSOR_EXPORT_S, check=False)
         except subprocess.TimeoutExpired:
@@ -346,6 +431,76 @@ def cursor_archive(event: dict, LD) -> int:
     return 0
 
 
+def grok_store() -> Path:
+    """Grok CLI's transcript store: $GROK_HOME/agent-host/projects, GROK_HOME
+    defaulting to ~/.grok (Grok's docs, 17-sessions.md)."""
+    gh = os.environ.get("GROK_HOME", "")
+    return (Path(gh) if os.path.isabs(gh) else Path.home() / ".grok") / "agent-host" / "projects"
+
+
+def grok_match(event: dict, pa):
+    """(working folder, transcript) for the compacting Grok CLI session, or
+    (None, why). Grok 2.0.25 keeps a session in Cursor's format at
+    <grok_store()>/<cursor_slug(folder)>/agent-transcripts/<id>/<id>.jsonl,
+    the transcript_path its PreCompact payload carries (a live probe,
+    2026-12-28). Taken only there, by cursor_match's rules: the session's id
+    as the name, the event's cwd and workspaceRoot each as given and
+    resolved, plain_file_in, exactly one transcript, and transcript_path,
+    when the event carries one, that file. The folders that claim it count by
+    real path, so two spellings of one folder are one; two folders are
+    refused (Grok's folder names fold "/" and "-" alike, so /x/a-b and /x/a/b
+    share one: a sibling project must never receive the archive), and never
+    picked by order (a security review, 2026-12-28). The archive folder is
+    workspaceRoot as Grok spells it when it is that folder, else cwd, else
+    its real path: the archive root's walk reads the spelling's parents."""
+    name = pa.cursor_chat_name(event.get("session_id"))
+    if name is None:
+        return None, "the event names no session; nothing to archive"
+    roots = list(dict.fromkeys(r for r in (event.get("cwd"), event.get("workspaceRoot"))
+                               if isinstance(r, str) and os.path.isabs(r) and len(r) <= 4096 and os.path.isdir(r)))
+    if not roots:
+        return None, "the event names no working folder; not archiving"
+    found = {}
+    for r in roots:
+        for form in dict.fromkeys((r, os.path.realpath(r))):
+            real = plain_file_in(grok_store(), (pa.cursor_slug(form), "agent-transcripts", name, f"{name}.jsonl"))
+            if real:
+                found.setdefault(real, set()).add(os.path.realpath(r))
+    if not found:
+        return None, "no transcript for this session in Grok's store for its folder; nothing to archive"
+    if len(found) > 1:
+        return None, "more than one transcript in Grok's store matches this session; nothing archived"
+    real, owners = next(iter(found.items()))
+    if len(owners) > 1:
+        return None, "more than one folder claims this session's transcript in Grok's store; nothing archived"
+    tp = event.get("transcript_path")
+    if isinstance(tp, str) and tp.strip():
+        try:
+            same = os.path.realpath(tp) == real
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            return None, "transcript_path is not this session's transcript in Grok's store; nothing archived"
+    owner = next(iter(owners))
+    ws = next((r for r in (event.get("workspaceRoot"), event.get("cwd")) if r in roots and os.path.realpath(r) == owner), owner)
+    return (ws, Path(real)), ""
+
+
+def grok_archive(event: dict, LD) -> int:
+    """Archive a Grok CLI session before it compacts (4.5.1): grok_match, then
+    export_locked, as Cursor's. Always 0 and never a reply."""
+    pa = load_paths(own=True)
+    if pa is None:
+        log("could not locate scripts/_paths.py; skipping")
+        return 0
+    event = LD.from_grok(event)
+    match, why = grok_match(event, pa)
+    if match is None:
+        log(why)
+        return 0
+    ws, tx = match
+    return export_locked(LD, pa, LD.state_key(event), ws, tx, pa.cursor_chat_name(event.get("session_id")), "session")
+
 def _run() -> int:
     # The event JSON on stdin identifies WHICH session is compacting —
     # authoritative when present (mtime guessing misfires with concurrent
@@ -362,15 +517,19 @@ def _run() -> int:
         if LD is not None and LD.is_cursor(event):
             return cursor_archive(event, LD) if event.get("hook_event_name") == "preCompact" else 0
 
+    if os.environ.get("GROK_PLUGIN_ROOT") and isinstance(event.get("hookEventName"), str):   # Grok CLI's plugin hook
+        LD = load_delivery()
+        if LD is not None and LD.is_grok(event):
+            return grok_archive(event, LD) if event.get("hookEventName") == "pre_compact" else 0
+
     pa = load_paths()
     if pa is None:
         log("could not locate scripts/_paths.py; skipping")
         return 0
     cwd = event_cwd(event)
-    root = pa.archive_root(cwd)
+    root, why = archive_root_why(pa, cwd, "session")
     if root is None:
-        log(f"the project root for {cwd} would be the home folder, which holds no "
-            "perdure/; not archiving there (open the session in a project folder)")
+        log(why)
         return 0
     if session_id is None:
         jsonl = find_current_session_jsonl(cwd)
@@ -390,11 +549,15 @@ def _run() -> int:
         log("could not locate scripts/export-session.py; skipping")
         return 0
 
+    where = project_args(root)
+    if where is None:
+        log(f"{root} cannot be read; not archiving there")
+        return 0
     cmd = [
         sys.executable,
         str(script),
         "--session-id", session_id,
-        "--project-dir", str(root),
+        *where,
         "--format", "medium",
     ]
 

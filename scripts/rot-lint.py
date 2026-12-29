@@ -498,9 +498,12 @@ def lint_report(path: Path, lines=None):
     #    local namespace (two independent 1..N tables are normal); a table that
     #    CONTINUES the file's numbering (first id != 1) shares the global
     #    namespace, so re-defining an id there is a real cross-reference hazard.
+    #    A fenced row is quoted text, as for the other line checks, and it
+    #    ends the table it follows: a record quoting another record's table
+    #    in a code fence was refused at close (an outside audit, 4.5.1).
     tables, cur = [], []
     for n, l in enumerate(lines, 1):
-        m = re.match(r"\|\s*(?:D\s*)?(\d{1,3})\s*\|", l)
+        m = None if n in fenced else re.match(r"\|\s*(?:D\s*)?(\d{1,3})\s*\|", l)
         if m and l.count("|") >= 3:
             cur.append((n, int(m.group(1))))
         elif cur:

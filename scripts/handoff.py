@@ -497,10 +497,15 @@ def build(root: Path):
             except OSError:
                 rec.touched = ""
 
-    # staleness: commits touching the record's named files after `updated:`
+    # staleness: commits touching the record's named files after `updated:`,
+    # asked only for the records whose ⚠ line the page can print. The page
+    # lists every lint-clean record but the completed ones past the newest
+    # DONE_SHOWN, and a probe for those was one git log each whose answer went
+    # unread: 2.7 s at 100 records, 11.5 s at 500 (an outside audit, 4.5.1).
     if in_git:
+        unshown = {id(r) for r in done_records(records)[DONE_SHOWN:]}
         for rec in records:
-            if rec.findings or not rec.updated or not rec.named_files:
+            if rec.findings or id(rec) in unshown or not rec.updated or not rec.named_files:
                 continue
             existing = [f for f in sorted(rec.named_files)[:20]
                         if pa.path_exists(root / f)]
@@ -522,6 +527,16 @@ def contradictions(r):
 
 def unwritten(r):
     return any(f[0] == "placeholder" for f in r.findings)
+
+
+DONE_SHOWN = 8   # completed records the page lists; the older ones are counted
+
+
+def done_records(records):
+    """The lint-clean terminal records with frontmatter, newest first: the
+    page's *Recently completed* list is the first DONE_SHOWN of them."""
+    return sorted([r for r in records if not contradictions(r) and r.is_terminal and not r.freeform],
+                  key=lambda r: r.updated, reverse=True)
 
 
 def _moment_key(value: str):
@@ -669,9 +684,8 @@ def render(root: Path, records, adrs, page_dir: Path):
              and not r.is_terminal and not r.is_parked]
     parked = sorted([r for r in clean if r.is_parked and not r.freeform],
                     key=lambda r: r.updated, reverse=True)
-    done_all = sorted([r for r in clean if r.is_terminal and not r.freeform],
-                      key=lambda r: r.updated, reverse=True)
-    done = done_all[:8]
+    done_all = done_records(records)
+    done = done_all[:DONE_SHOWN]
     freeform = [r for r in clean if r.freeform]
 
     L = []

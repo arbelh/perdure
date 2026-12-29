@@ -528,9 +528,6 @@ def lessons_dir_problem(root) -> str:
     return ""
 
 
-_DIR_OPEN = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-
-
 def open_lessons_dir(root, create=False) -> int:
     """A descriptor on root's perdure/lessons/, opened one folder at a time
     from root without following a link (O_NOFOLLOW | O_DIRECTORY), so a write
@@ -545,22 +542,16 @@ def open_lessons_dir(root, create=False) -> int:
     except OSError as e:
         raise LessonsDirError(f"the project folder cannot be opened ({e.strerror})")
     try:
-        pfd = os.open("perdure", _DIR_OPEN, dir_fd=rfd)
+        pfd = pa.open_subfolder(rfd, "perdure")
     except OSError as e:
         raise LessonsDirError(f"perdure/ cannot be opened as a folder, not as a link ({e.strerror})")
     finally:
         os.close(rfd)
     try:
         try:
-            return os.open("lessons", _DIR_OPEN, dir_fd=pfd)
+            return pa.open_subfolder(pfd, "lessons", create)
         except FileNotFoundError:
-            if not create:
-                raise LessonsDirError("this project has no perdure/lessons/ folder")
-        try:
-            os.mkdir("lessons", 0o777, dir_fd=pfd)
-        except FileExistsError:
-            pass
-        return os.open("lessons", _DIR_OPEN, dir_fd=pfd)
+            raise LessonsDirError("this project has no perdure/lessons/ folder")
     except LessonsDirError:
         raise
     except OSError as e:

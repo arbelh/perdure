@@ -17,6 +17,16 @@ results; the archive's header says so. Its dates come from the lines'
 timestamps when they carry any, else from the file's times. --sweep reads
 Claude Code's store only.
 
+Grok CLI's sessions (4.5.1) are kept in the same format under its own home:
+$GROK_HOME/agent-host/projects/<folder>/agent-transcripts/<id>/<id>.jsonl,
+GROK_HOME defaulting to ~/.grok (seen on Grok CLI 2.0.25: the transcript_path
+its hook payloads carry). --session-id looks there after Cursor's store, and a
+transcript under that store is archived with Grok CLI as its host. A user
+message Grok adds itself, with no <user_query> and opening with a tag seen
+on 2.0.25 (GROK_ADDED: the subagent types and the dynamic tools it states
+again after a compaction), is not copied: one line gives its size, and it is
+not counted as a user message. Any other form is kept.
+
 Modes:
     Single session:  --session-id <uuid> [--output <path>]
                      [--transcript <file>] (the session id defaults to its name)
@@ -38,6 +48,7 @@ Output path default: <project-root>/perdure/archives/session-<YYYY-MM-DD>-<slug>
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import json
 import os
@@ -61,6 +72,8 @@ _pa_spec.loader.exec_module(_pa)
 
 PROJECTS_ROOT = Path.home() / ".claude" / "projects"
 CURSOR_PROJECTS = Path.home() / ".cursor" / "projects"
+GROK_PROJECTS = (Path(os.environ["GROK_HOME"]) if os.path.isabs(os.environ.get("GROK_HOME", ""))
+                 else Path.home() / ".grok") / "agent-host" / "projects"
 TOOL_OUTPUT_MAX_LINES = 3
 TOOL_OUTPUT_MAX_CHARS = 240
 COMMAND_MAX_CHARS = 120
@@ -410,8 +423,32 @@ def cursor_chat_folder(jsonl_path: Path) -> str | None:
     return None
 
 
+def in_grok_store(jsonl_path: Path) -> bool:
+    """True when the transcript's real path lies in Grok CLI's store."""
+    try:
+        return os.path.realpath(jsonl_path).startswith(os.path.realpath(GROK_PROJECTS) + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+# The tags a user message Grok CLI adds itself opens with, as seen on 2.0.25: the
+# subagent types, models and dynamic tools it states again after a compaction
+GROK_ADDED = ("available_subagent_types", "available_subagent_models", "dynamic_tools", "dynamic_tool_namespaces")
+
+
+def grok_context(content: Any) -> int:
+    """The size of a user message Grok CLI adds itself (text with no
+    <user_query> that opens with one of GROK_ADDED's tags), else 0. Only the
+    tags seen are matched: a message in a form not seen yet is kept, never
+    dropped (the review of 89a8608)."""
+    text = extract_text(content).strip()
+    if "<user_query>" in text or not any(text.startswith(f"<{tag}>") for tag in GROK_ADDED):
+        return 0
+    return len(text)
+
+
 def collect_cursor_metadata(messages: list[Any], jsonl_path: Path, project_dir: Path,
-                            session_id: str | None, aliases=()) -> dict[str, Any]:
+                            session_id: str | None, aliases=(), grok: bool = False) -> dict[str, Any]:
     """collect_metadata for a Cursor transcript. The id is the one asked for,
     as Cursor writes it in its file names, else the file's name; the name the
     project folder's, as for a Claude Code transcript without a slug. Dates
@@ -442,7 +479,7 @@ def collect_cursor_metadata(messages: list[Any], jsonl_path: Path, project_dir: 
     for m in cursor_lines(messages):
         content = m["message"].get("content")
         if m["role"] == "user":
-            if strip_system_reminders(cursor_user_text(content)).strip():
+            if strip_system_reminders(cursor_user_text(content)).strip() and not (grok and grok_context(content)):
                 user_count += 1
         else:
             assistant_count += 1
@@ -462,6 +499,7 @@ def collect_cursor_metadata(messages: list[Any], jsonl_path: Path, project_dir: 
         "user_count": user_count,
         "assistant_count": assistant_count,
         "tool_counter": tool_counter,
+        "grok": grok,
     }
 
 
@@ -531,17 +569,18 @@ def render_cursor_header(meta: dict[str, Any], jsonl_path: Path, fmt: str) -> st
     tool_breakdown = ", ".join(f"{name}: {n}" for name, n in meta["tool_counter"].most_common()) or "none"
     jsonl_size = jsonl_path.stat().st_size if jsonl_path.exists() else 0
     when = " (the transcript file's times: no message carries one)" if meta["file_times"] else ""
+    whose, host = ("Grok's", "Grok CLI") if meta.get("grok") else ("Cursor's", "Cursor (or Grok Build)")
     project = f"**Project:** `{meta['cwd']}`  \n"
     if meta["chat_folder"] and meta["elsewhere"]:      # exported by hand into another project
-        project = (f"**Project:** `{meta['chat_folder']}` (Cursor's folder name for the chat's workspace)  \n"
+        project = (f"**Project:** `{meta['chat_folder']}` ({whose} folder name for the chat's workspace)  \n"
                    f"**Exported into:** `{meta['cwd']}`  \n")
     elif meta["chat_folder"]:
-        project += f"**Chat's workspace:** `{meta['chat_folder']}` (Cursor's folder name)  \n"
+        project += f"**Chat's workspace:** `{meta['chat_folder']}` ({whose} folder name)  \n"
     return (
         f"# Session Archive: {meta['slug']}\n"
         f"\n"
         f"**Session ID:** `{meta['session_id']}`  \n"
-        f"**Host:** Cursor (or Grok Build). Its transcript keeps the dialogue and the tool calls, "
+        f"**Host:** {host}. Its transcript keeps the dialogue and the tool calls, "
         f"not the tools' results, so this archive has none  \n"
         f"**Date range:** {format_ts(meta['first_ts'])} → {format_ts(meta['last_ts'])}{when}  \n"
         f"{project}"
@@ -640,12 +679,17 @@ def render_footer(meta: dict[str, Any]) -> str:
     )
 
 
-def render_cursor_messages(messages: list[Any], fmt: str) -> str:
+def render_cursor_messages(messages: list[Any], fmt: str, grok: bool = False) -> str:
     """The dialogue of a Cursor transcript; turn_ended and other typed lines
     are skipped. A user line reads as Claude Code's does, without Cursor's
-    wrappers, stamped with its own <timestamp>."""
+    wrappers, stamped with its own <timestamp>. grok: a message Grok CLI adds
+    itself (grok_context) is one line with its size."""
     out: list[str] = []
     for msg in cursor_lines(messages):
+        if msg["role"] == "user" and grok and grok_context(msg["message"].get("content")):
+            out.append(f"\n**User:** _(context Grok added, {grok_context(msg['message'].get('content')):,} "
+                       "characters; not archived)_\n")
+            continue
         if msg["role"] == "user":
             content = msg["message"].get("content")
             ts = cursor_timestamp(extract_text(content))
@@ -660,12 +704,12 @@ def render_cursor_messages(messages: list[Any], fmt: str) -> str:
     return "".join(out)
 
 
-def render_cursor_footer(jsonl_path: Path) -> str:
+def render_cursor_footer(jsonl_path: Path, grok: bool = False) -> str:
     return (
         "\n---\n"
         "\n*Archive generated by `perdure` "
         f"v1.5 (export-session.py).*  \n"
-        f"*Source of truth: the Cursor transcript `{jsonl_path}`.*\n"
+        f"*Source of truth: the {'Grok CLI' if grok else 'Cursor'} transcript `{jsonl_path}`.*\n"
     )
 
 
@@ -702,18 +746,37 @@ class Refused(RuntimeError):
     """A refusal: main() prints it as one line and exits 1."""
 
 
-def check_archive_dir(project_dir: Path) -> None:
+def check_archive_dir(project_dir: Path):
     """Refuse an archive folder a link would move: perdure/, perdure/archives/
     or perdure/.gitignore a link, or the archive folder resolving anywhere but
     <project, resolved>/perdure/archives (as the close gate checks the HANDOFF
-    page). Run before anything is created there, and again after."""
+    page). Run before anything is created there, and again after. Since 4.5.1
+    also what _paths.py's archive_dir_refusal refuses (Windows unchanged): the
+    project folder, perdure/ or perdure/archives/ writable by every user, such
+    as /tmp, where another user could plant one to collect archives or a link
+    at an archive's name; the project folder, perdure/ or perdure/archives/
+    another user owns; a folder above the project another user owns or that
+    its group or every user can write without the sticky bit. Root included.
+    Returns (real path, (st_dev, st_ino)) of the project folder, resolved
+    once here: publish_archive opens exactly that path and refuses another
+    folder found there (ident None when it cannot be read)."""
+    real = os.path.realpath(project_dir)            # resolved once: the write opens exactly this path
+    try:
+        st = os.stat(real)
+        ident = (st.st_dev, st.st_ino)
+    except OSError:
+        ident = None
     pd = project_dir / "perdure"
     for p in (pd, pd / "archives", pd / ".gitignore"):
         if p.is_symlink():
             raise Refused(f"{p} is a link; not writing archives through it")
-    want = os.path.join(os.path.realpath(project_dir), "perdure", "archives")
+    bad = _pa.archive_dir_refusal(real)
+    if bad:
+        raise Refused(bad[1])
+    want = os.path.join(real, "perdure", "archives")
     if os.path.realpath(pd / "archives") != want:
         raise Refused(f"{pd / 'archives'} does not resolve to {want}; not writing archives there")
+    return real, ident
 
 
 def export_session(
@@ -723,6 +786,7 @@ def export_session(
     project_dir: Path,
     session_id: str | None = None,
     aliases=(),
+    project_ident=None,
 ) -> Path:
     """Export a single JSONL to markdown. Returns the output path. session_id
     names a Cursor transcript's session (its lines carry none); Claude Code's
@@ -733,25 +797,33 @@ def export_session(
         raise RuntimeError(f"No messages in {jsonl_path}")
 
     cursor = is_cursor_transcript(messages)
-    meta = collect_cursor_metadata(messages, jsonl_path, project_dir, session_id, aliases) if cursor \
+    grok = cursor and in_grok_store(jsonl_path)
+    meta = collect_cursor_metadata(messages, jsonl_path, project_dir, session_id, aliases, grok=grok) if cursor \
         else collect_metadata(messages)
     if cursor and meta["elsewhere"]:
-        print(f"warning: this chat is from Cursor's workspace folder {meta['chat_folder']}, not "
+        print(f"warning: this chat is from {'Grok' if grok else 'Cursor'}'s workspace folder {meta['chat_folder']}, not "
               f"{project_dir}; archiving it there anyway (--project-dir names another project)",
               file=sys.stderr)
+    if cursor:
+        def render() -> str:
+            return (render_cursor_header(meta, jsonl_path, fmt) + render_cursor_messages(messages, fmt, grok=grok)
+                    + render_cursor_footer(jsonl_path, grok=grok))
+    else:
+        def render() -> str:
+            return render_header(meta, jsonl_path, fmt) + render_messages(messages, fmt) + render_footer(meta)
     if not output_path:
         archive_dir = project_dir / "perdure" / "archives"
-        check_archive_dir(project_dir)
+        real, ident = check_archive_dir(project_dir)
+        if project_ident is not None:              # the hook resolved it once: that exact path, that folder
+            real, ident = str(project_dir), project_ident
         # the name and the header carry the transcript's session id: refused before anything is created
         # unless it holds only a UUID's characters and those of Cursor's names (ID_OK)
         if meta["session_id"] and not (isinstance(meta["session_id"], str) and ID_OK.fullmatch(meta["session_id"])):
             raise Refused(f"the transcript's session id {str(meta['session_id'])[:40]!r} has characters an archive's "
                           "name cannot carry; not archiving it")
-        fname = archive_filename(
-            meta["session_id"],
-            meta["slug"],
-            date_only(meta["first_ts"]),
-        )
+
+        def name_for(n: int) -> str:
+            return archive_filename(meta["session_id"], meta["slug"], date_only(meta["first_ts"]), n)
         # ONE archive per session id: a session's name can change between
         # exports (the transcript's `slug` field appears mid-session, measured
         # 2026-10-02: one session held two archive names), so an existing
@@ -759,9 +831,12 @@ def export_session(
         # Matched on the FULL id in its header: two sessions can share the
         # short id the name carries, and the other one's archive is kept.
         sid = meta["session_id"] or jsonl_path.stem
+        if _pa.anchored_writes():
+            return publish_archive(project_dir, real, ident, sid, name_for, render(), cursor)
+        # Windows: by path, as before 4.5.1 (no O_NOFOLLOW for folders, no dir_fd)
         output_path = existing_archive_for(archive_dir, sid)
         if output_path is None:
-            output_path = archive_dir / fname
+            output_path = archive_dir / name_for(1)
             n = 1
             # the name is taken (another session sharing the short id, the
             # same day and slug): number it rather than overwrite that archive
@@ -770,43 +845,308 @@ def export_session(
                         and archive_session_id(output_path) == sid:
                     break         # another run for this chat wrote it just now: the same archive
                 n += 1
-                output_path = archive_dir / archive_filename(
-                    meta["session_id"], meta["slug"], date_only(meta["first_ts"]), n)
+                output_path = archive_dir / name_for(n)
         # the final name must name a file in archive_dir itself, checked before anything is created
         if os.path.dirname(os.path.abspath(output_path)) != os.path.abspath(archive_dir):
             raise Refused(f"the archive's name would put it outside {archive_dir}; not writing it")
         _gi = archive_dir.parent / ".gitignore"
         if not _gi.exists():
             archive_dir.parent.mkdir(parents=True, exist_ok=True)
-            _body = ("# perdure records root (ADR-010). Committed: workflows/, decisions/.\n"
-                     "# Local by default (opt in explicitly before committing):\narchives/\nruns/\n")
             try:
-                import json as _json
-                _pp = Path.home() / ".claude" / "perdure-preferences.json"
-                if _pp.exists():
-                    if _json.loads(_pp.read_text(encoding="utf-8")).get("preferences", {}).get("commit-archives") is True:
-                        _body = ("# perdure records root (ADR-010). All records committed (commit-archives: true).\n"
-                                 "# Scratch only:\nruns/.last-spawn.json\n")
-            except Exception:
-                pass
-            try:
-                _gi.write_text(_body, encoding="utf-8")
+                # created, never opened through a link or over a file made in between
+                _fd = os.open(_gi, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                with os.fdopen(_fd, "wb") as _f:
+                    _f.write(gitignore_body().encode("utf-8"))
             except OSError:
                 pass
         archive_dir.mkdir(parents=True, exist_ok=True)
         check_archive_dir(project_dir)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if cursor:
-        write_atomic(output_path, render_cursor_header(meta, jsonl_path, fmt)
-                     + render_cursor_messages(messages, fmt) + render_cursor_footer(jsonl_path))
-        return output_path
-    header = render_header(meta, jsonl_path, fmt)
-    body = render_messages(messages, fmt)
-    footer = render_footer(meta)
-    output_path.write_text(header + body + footer, encoding="utf-8", errors="replace")
+    # through a temporary file and a rename: a link at the name is replaced,
+    # never written through (the security review of 3eaca1a)
+    write_atomic(output_path, render())
     return output_path
 
+
+def gitignore_body() -> str:
+    """The perdure/.gitignore the first archive writes, per commit-archives."""
+    body = ("# perdure records root (ADR-010). Committed: workflows/, decisions/.\n"
+            "# Local by default (opt in explicitly before committing):\narchives/\nruns/\n")
+    try:
+        pp = Path.home() / ".claude" / "perdure-preferences.json"
+        if pp.exists():
+            if json.loads(pp.read_text(encoding="utf-8")).get("preferences", {}).get("commit-archives") is True:
+                body = ("# perdure records root (ADR-010). All records committed (commit-archives: true).\n"
+                        "# Scratch only:\nruns/.last-spawn.json\n")
+    except Exception:
+        pass
+    return body
+
+
+ARCHIVE_LOCK_WAIT_S = 20.0   # how long an export waits for another export of the same archive folder
+
+
+def lock_folder():
+    """A descriptor on the user's private lock folder, ~/.claude/perdure-locks/
+    (made 0700 when missing; ~/.claude itself is never made), opened without
+    following a link and used only when it is a folder this user owns that no
+    one else can read, write or enter; else None. HOME unset: None."""
+    import stat
+    home = os.environ.get("HOME", "")
+    if not os.path.isabs(home):
+        return None
+    path = os.path.join(home, ".claude", "perdure-locks")
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def hold_archive_lock(afd: int):
+    """An flock that makes the exports into one archives/ folder choose a name
+    and publish one at a time: a descriptor holding it (released when
+    closed), or None, and the export goes on without it. The lock file lives
+    in the user's private lock folder (lock_folder), named from the archives
+    folder's identity, archive-<st_dev>-<st_ino>.lock, so no file appears in
+    the repository; it is made 0600 through that folder's descriptor
+    (O_NOFOLLOW, O_CREAT, never O_TRUNC) and used only when it is a regular
+    file of this user's that no one else can read or write. Neither a lock
+    busy past ARCHIVE_LOCK_WAIT_S nor an unusable one refuses the archive
+    (two security reviews of 67721eb: a lock others could hold refused every
+    archive): publication stays correct without it, a new archive by a link
+    that never overwrites, this session's by a rename of its own file."""
+    try:
+        import fcntl
+        import stat
+        import time
+    except ImportError:
+        return None
+    lfd = lock_folder()
+    if lfd is None:
+        return None
+    try:
+        ast = os.fstat(afd)
+        name = f"archive-{ast.st_dev}-{ast.st_ino}.lock"
+        give_up = time.monotonic() + 1.0
+        while True:
+            try:
+                fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), 0o600,
+                             dir_fd=lfd)
+                break
+            except FileNotFoundError:     # macOS, a first create relative to a folder fd racing another (open_lock's note)
+                if time.monotonic() >= give_up:
+                    return None
+                time.sleep(0.002)
+    except OSError:
+        return None
+    finally:
+        os.close(lfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            os.close(fd)
+            return None
+        deadline = time.monotonic() + ARCHIVE_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+            except OSError:
+                break
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+def session_archive_at(afd: int, name: str, session_id: str):
+    """(mtime, name) when `name` in the archives/ folder afd is a regular file
+    of this user's whose header names this FULL session id
+    (archive_session_id's reading), opened without following a link; else
+    None. A file another user owns is never this session's archive, so it is
+    never replaced (a fourth security review)."""
+    import stat
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=afd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return None
+        head = os.read(fd, 16384).decode("utf-8", errors="replace")[:4096]
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    m = _HEADER_ID.search(head)
+    return (st.st_mtime, name) if m and m.group(1).strip() == session_id else None
+
+
+def existing_archive_at(afd: int, session_id: str) -> str | None:
+    """existing_archive_for read through the archives/ folder's descriptor:
+    the name of this session's archive (session-*-<id8>.md whose header names
+    the FULL id, the most recently written of several), or None."""
+    short = session_id[:8]
+    if len(short) != 8:
+        return None
+    hits = []
+    for n in os.listdir(afd):
+        if n.startswith("session-") and n.endswith(f"-{short}.md") and len(n) >= len("session-") + len(short) + 4:
+            hit = session_archive_at(afd, n, session_id)
+            if hit:
+                hits.append(hit)
+    return max(hits)[1] if hits else None
+
+
+# os.link's errors on a filesystem without hard links (exFAT, SMB, some FUSE mounts; Gemini's review of 9b4d9ce)
+NO_HARD_LINKS = {errno.EPERM, errno.EXDEV, errno.ENOSYS, getattr(errno, "ENOTSUP", -1),
+                 getattr(errno, "EOPNOTSUPP", -1)}
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def keep_mode(afd: int, name: str, fd: int) -> bool:
+    """Give fd the mode of the regular file `name` in afd, less group and other
+    write (0o022 cleared, every other bit kept). False when `name` is gone (a
+    concurrent unlink); True otherwise, a file that is not regular leaving
+    fd's own mode."""
+    import stat
+    try:
+        st = os.stat(name, dir_fd=afd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISREG(st.st_mode):
+        os.fchmod(fd, stat.S_IMODE(st.st_mode) & ~0o022)
+    return True
+
+
+def create_exclusive(afd: int, name: str, data: bytes) -> None:
+    """Publish a new archive where os.link cannot: created only when the name
+    is free (O_CREAT | O_EXCL | O_NOFOLLOW, 0o644), written, fsynced; a name
+    taken raises FileExistsError, and nothing is ever renamed onto a new name.
+    A write that fails removes the half-written file."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=afd)
+    try:
+        write_all(fd, data)
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(name, dir_fd=afd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+
+
+def publish_archive(project_dir: Path, real: str, ident, session_id: str, name_for, text: str, cursor: bool) -> Path:
+    """Write the archive through folder descriptors (Codex's pre-release
+    review of 7688847): the project folder opened at the real path
+    check_archive_dir resolved and refused unless it is still the folder it
+    checked (ident), then perdure/ and perdure/archives/ one folder at a time,
+    never through a link, each this user's and not writable by every user
+    once open (_paths.open_archive_folders), so a folder swapped after the
+    checks cannot move the archive. Under hold_archive_lock when it can be
+    held: this session's archive, when there is one, is replaced by a rename;
+    a new one is published with a link that never overwrites, and a name
+    another session took (sessions sharing the short id, the date and the
+    slug) moves on to the next number. The .gitignore is created only as a
+    new file in perdure/. Returns the path."""
+    import stat
+    try:
+        pfd, afd = _pa.open_archive_folders(real, ident)
+    except _pa.ArchiveFolderError as e:
+        raise Refused(str(e))
+    except OSError as e:
+        raise Refused(f"{project_dir / 'perdure' / 'archives'} cannot be opened as a folder, not through a link "
+                      f"({e.strerror}); not writing archives there")
+    tmp = lock = None
+    try:
+        try:
+            gfd = os.open(".gitignore", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=pfd)
+            with os.fdopen(gfd, "wb") as f:
+                f.write(gitignore_body().encode("utf-8"))
+        except OSError:
+            pass
+        lock = hold_archive_lock(afd)
+        existing = existing_archive_at(afd, session_id)
+        data = text.encode("utf-8", errors="replace")      # a lone surrogate becomes "?"
+        tmp = f".archive.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=afd)
+        try:
+            if existing is not None:
+                keep_mode(afd, existing, fd)
+            write_all(fd, data)
+        finally:
+            os.close(fd)
+        if existing is not None:
+            os.replace(tmp, existing, src_dir_fd=afd, dst_dir_fd=afd)
+            tmp = None
+            return project_dir / "perdure" / "archives" / existing
+        n, linkable = 1, True
+        while True:
+            name = name_for(n)
+            if not name or os.sep in name or name in (".", ".."):
+                raise Refused(f"the archive's name {name!r} would leave the archive folder; not writing it")
+            try:
+                if linkable:
+                    os.link(tmp, name, src_dir_fd=afd, dst_dir_fd=afd, follow_symlinks=False)
+                else:
+                    create_exclusive(afd, name, data)
+                return project_dir / "perdure" / "archives" / name
+            except FileExistsError:
+                if cursor and session_archive_at(afd, name, session_id):   # a regular file, opened without a link
+                    tfd = os.open(tmp, os.O_WRONLY | os.O_NOFOLLOW, dir_fd=afd)
+                    try:
+                        if not keep_mode(afd, name, tfd):
+                            continue                      # unlinked meanwhile: try this name again
+                    finally:
+                        os.close(tfd)
+                    os.replace(tmp, name, src_dir_fd=afd, dst_dir_fd=afd)   # another run for this chat wrote it just now
+                    tmp = None
+                    return project_dir / "perdure" / "archives" / name
+                n += 1
+                if n > 10000:
+                    raise Refused("no free archive name; not writing it")
+            except OSError as e:
+                if linkable and e.errno in NO_HARD_LINKS:
+                    linkable = False                      # this filesystem has none: create the names exclusively
+                    continue
+                raise
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=afd)
+            except OSError:
+                pass
+        if lock is not None:
+            os.close(lock)
+        os.close(pfd)
+        os.close(afd)
 
 def check_session_id(session_id: str) -> None:
     """Refuse an id that is not a plain name before it goes into a path and a
@@ -838,8 +1178,15 @@ def find_jsonl_for_session(session_id: str, project_dir: Path) -> Path:
             real = os.path.realpath(d / "agent-transcripts" / name / f"{name}.jsonl")
             if real.startswith(store + os.sep) and os.path.isfile(real):
                 return Path(real)
+    # then Grok CLI's sessions, kept the same way in its own store (4.5.1)
+    if name is not None and GROK_PROJECTS.is_dir():
+        store = os.path.realpath(GROK_PROJECTS)
+        for d in sorted(GROK_PROJECTS.iterdir()):
+            real = os.path.realpath(d / "agent-transcripts" / name / f"{name}.jsonl")
+            if real.startswith(store + os.sep) and os.path.isfile(real):
+                return Path(real)
     raise FileNotFoundError(
-        f"No JSONL found for session {session_id} under {PROJECTS_ROOT} or {CURSOR_PROJECTS}"
+        f"No JSONL found for session {session_id} under {PROJECTS_ROOT}, {CURSOR_PROJECTS} or {GROK_PROJECTS}"
     )
 
 
@@ -928,9 +1275,9 @@ def main() -> int:
         epilog=__doc__,
     )
     parser.add_argument("--session-id", help="UUID of session to archive (a Claude Code session, "
-                                             "or a Cursor conversation)")
+                                             "a Cursor conversation, or a Grok CLI session)")
     parser.add_argument("--transcript", type=Path,
-                        help="Archive this transcript file (Claude Code's or Cursor's) instead of "
+                        help="Archive this transcript file (Claude Code's, Cursor's or Grok CLI's) instead of "
                              "looking it up by --session-id")
     parser.add_argument("--output", type=Path,
                         help="Output file path (default: archives/<auto>.md)")
@@ -938,15 +1285,38 @@ def main() -> int:
                         default="medium", help="Output verbosity")
     parser.add_argument("--project-dir", type=Path, default=Path.cwd(),
                         help="Project root (default: cwd)")
+    parser.add_argument("--project-id",
+                        help="st_dev:st_ino of --project-dir, a real path resolved once by the pre-compact hook: the "
+                             "folder is opened at exactly that path and refused unless it is that one")
+    parser.add_argument("--alias", type=Path,
+                        help="another spelling of --project-dir (the path the hook was given), to tell whether a "
+                             "Cursor or Grok chat belongs to the project")
     parser.add_argument("--sweep", action="store_true",
                         help="Archive every JSONL for project that lacks an archive")
     parser.add_argument("--force", action="store_true",
                         help="Re-archive even if archive exists (sweep mode)")
     args = parser.parse_args()
 
-    project_dir = args.project_dir.resolve()
+    ident = None
+    if args.project_id:
+        m = re.fullmatch(r"(\d+):(\d+)", args.project_id)
+        if not m or not args.project_dir.is_absolute():
+            parser.error("--project-id takes <st_dev>:<st_ino>, with --project-dir an absolute real path")
+        project_dir, ident = Path(os.path.abspath(args.project_dir)), (int(m.group(1)), int(m.group(2)))
+    aliases = (Path(os.path.abspath(args.alias if args.alias else args.project_dir)),)
 
     try:
+        if ident is None and not args.output and _pa.anchored_writes():
+            # a path given by hand: resolved once, step by step, every link and folder on the way checked (the hook
+            # checks its own); the real path that check verified is the one used, never a second resolution
+            real, bad = _pa.archive_dir_check(args.project_dir)
+            if bad:
+                raise Refused(bad[1])
+            if real is None:
+                raise Refused(f"{args.project_dir} does not exist or cannot be resolved safely; not archiving there")
+            project_dir = Path(real)
+        elif ident is None:                         # --output, or Windows: by path, as before
+            project_dir = args.project_dir.resolve()
         if args.sweep:
             written = sweep_project(project_dir, args.format, args.force)
             print(f"\nSweep complete: {len(written)} archive(s) written to "
@@ -960,7 +1330,7 @@ def main() -> int:
         else:
             jsonl = find_jsonl_for_session(args.session_id, project_dir)
         out = export_session(jsonl, args.output, args.format, project_dir, session_id=args.session_id,
-                             aliases=(Path(os.path.abspath(args.project_dir)),))
+                             aliases=aliases, project_ident=ident)
     except Refused as e:
         print(f"export-session.py: refused: {e}", file=sys.stderr)
         return 1
